@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import math
 import threading
+import warnings
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import torch
@@ -55,25 +56,94 @@ def _prefill_sdpa_memory_safe(
     is_causal: bool,
     q_tile: int = 256,
 ) -> torch.Tensor:
-    """Run exact BF16 prefill SDPA without exploding VRAM on long sequences when Flash is absent."""
+    """Run exact BF16 prefill SDPA using fused cuDNN/Flash/Memory-Efficient kernels with bounded VRAM."""
     b, h_q, q_len, d = q.shape
     h_kv = k.shape[1]
     k_len = k.shape[2]
     g = h_q // h_kv
 
-    # Native fused backends with `is_causal=True` ONLY when q_len == k_len and no explicit mask!
-    # (PyTorch `is_causal=True` uses a top-left mask, NOT bottom-right, when q_len < k_len!)
+    # 1. Native fused GQA backends with `is_causal=True` ONLY when q_len == k_len and no explicit mask!
+    #    (PyTorch `is_causal=True` uses a top-left mask, NOT bottom-right, when q_len < k_len!)
+    #    Try FLASH_ATTENTION first for prefill (q_len > 1) to avoid cuDNN per-length graph recompilation.
     if attention_mask is None and (not is_causal or q_len == k_len):
-        for bk in (SDPBackend.CUDNN_ATTENTION, SDPBackend.FLASH_ATTENTION):
+        backends = (
+            (SDPBackend.FLASH_ATTENTION, SDPBackend.CUDNN_ATTENTION)
+            if q_len > 1
+            else (SDPBackend.CUDNN_ATTENTION, SDPBackend.FLASH_ATTENTION)
+        )
+        for bk in backends:
             try:
-                with sdpa_kernel(bk):
-                    return F.scaled_dot_product_attention(
-                        q, k, v, attn_mask=None, is_causal=(is_causal and q_len == k_len), scale=scaling, enable_gqa=(g > 1)
-                    )
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    with sdpa_kernel(bk):
+                        return F.scaled_dot_product_attention(
+                            q, k, v, attn_mask=None, is_causal=(is_causal and q_len == k_len), scale=scaling, enable_gqa=(g > 1)
+                        )
             except Exception:
                 pass
 
-    # Small sequence direct path (still handling bottom-right causal when q_len < k_len!)
+    # 2. Fused Memory-Efficient SDPA for chunked/masked prefill (5x-10x faster than MATH fallback!).
+    #    PyTorch's EFFICIENT_ATTENTION does not support enable_gqa=True on CUDA, so we expand KV
+    #    either all-at-once (when <= 256 MB) or 1 KV-head group at a time to bound peak VRAM.
+    if q.is_cuda and q_len > 1:
+        eff_mask = attention_mask
+        if eff_mask is not None:
+            if eff_mask.dtype == torch.bool:
+                eff_mask = torch.where(eff_mask, 0.0, float("-inf")).to(dtype=q.dtype)
+            elif eff_mask.dtype != q.dtype:
+                eff_mask = eff_mask.to(dtype=q.dtype)
+        use_square_causal = (eff_mask is None) and is_causal and (q_len == k_len)
+        need_br_causal = (eff_mask is None) and is_causal and (q_len < k_len)
+
+        def _run_eff_chunk(q_c: torch.Tensor, k_c: torch.Tensor, v_c: torch.Tensor, m_c: Optional[torch.Tensor], sq_c: bool) -> torch.Tensor:
+            kc_len = k_c.shape[2]
+            exp_b = 2 * b * h_q * kc_len * d * k_c.element_size()
+            if g == 1 or exp_b <= 256_000_000:
+                k_e = k_c if g == 1 else k_c.repeat_interleave(g, dim=1)
+                v_e = v_c if g == 1 else v_c.repeat_interleave(g, dim=1)
+                return F.scaled_dot_product_attention(
+                    q_c, k_e, v_e, attn_mask=m_c, is_causal=sq_c, scale=scaling
+                )
+            out_c = torch.empty_like(q_c)
+            for h in range(h_kv):
+                qh = q_c[:, h * g : (h + 1) * g, :, :]
+                kh = k_c[:, h : h + 1, :, :].expand(b, g, kc_len, d)
+                vh = v_c[:, h : h + 1, :, :].expand(b, g, kc_len, d)
+                mh = None if m_c is None else (
+                    m_c if (m_c.ndim < 4 or m_c.shape[1] == 1) else m_c[:, h * g : (h + 1) * g, :, :]
+                )
+                out_c[:, h * g : (h + 1) * g, :, :] = F.scaled_dot_product_attention(
+                    qh, kh, vh, attn_mask=mh, is_causal=sq_c, scale=scaling
+                )
+            return out_c
+
+        try:
+            with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+                if need_br_causal:
+                    past_len = k_len - q_len
+                    # Bound causal mask VRAM strictly <= 128 MB even at 64K-128K chunked prefill!
+                    q_step = max(256, min(q_len, 64_000_000 // max(1, k_len)))
+                    if q_step >= q_len:
+                        q_pos = torch.arange(past_len, past_len + q_len, device=q.device).unsqueeze(1)
+                        k_pos = torch.arange(0, k_len, device=q.device).unsqueeze(0)
+                        cm = torch.where(k_pos <= q_pos, 0.0, float("-inf")).to(dtype=q.dtype).view(1, 1, q_len, k_len)
+                        return _run_eff_chunk(q, k, v, cm, False)
+                    out_eff = torch.empty_like(q)
+                    for qs in range(0, q_len, q_step):
+                        qe = min(qs + q_step, q_len)
+                        k_end = past_len + qe
+                        q_pos = torch.arange(past_len + qs, past_len + qe, device=q.device).unsqueeze(1)
+                        k_pos = torch.arange(0, k_end, device=q.device).unsqueeze(0)
+                        cm = torch.where(k_pos <= q_pos, 0.0, float("-inf")).to(dtype=q.dtype).view(1, 1, qe - qs, k_end)
+                        out_eff[:, :, qs:qe, :] = _run_eff_chunk(
+                            q[:, :, qs:qe, :], k[:, :, :k_end, :], v[:, :, :k_end, :], cm, False
+                        )
+                    return out_eff
+                return _run_eff_chunk(q, k, v, eff_mask, use_square_causal)
+        except Exception:
+            pass
+
+    # 3. Small sequence direct path (still handling bottom-right causal when q_len < k_len!)
     if q_len <= q_tile and (b * h_q * q_len * k_len * 4) < 256_000_000:
         if attention_mask is None and is_causal and q_len < k_len:
             past_len = k_len - q_len
@@ -279,6 +349,7 @@ class GeoKVHFCache(Cache):
                     val = getattr(tf, attr)
                     if val is not None:
                         setattr(tf, attr, val.index_select(0, idx_d))
+            lc.invalidate_decode_plan()
 
     def measure_allocated_memory(self) -> MemoryBreakdown:
         """Exact model-wide allocated GPU KV memory across ALL layers + shared assets + scratch (counted ONCE)."""

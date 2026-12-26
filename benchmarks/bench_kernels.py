@@ -65,11 +65,27 @@ def bench_cuda_us(fn, warmup: int = 20, iters: int = 80) -> Tuple[float, float]:
         fn()
     torch.cuda.synchronize(device)
 
-    n_trials = 11
-    inner = max(4, min(16, iters // n_trials))
-    trial_us: List[float] = []
+    # Calibrate burst size so each burst spans ~4-10 ms (matches a real 28-80 layer decode
+    # step and prevents Windows WDDM idle-queue flush stalls from skewing sub-200us kernels).
     s = torch.cuda.Event(enable_timing=True)
     e = torch.cuda.Event(enable_timing=True)
+    s.record()
+    for _ in range(4):
+        fn()
+    e.record()
+    torch.cuda.synchronize(device)
+    est_us = max(1.0, (s.elapsed_time(e) * 1000.0) / 4.0)
+    if est_us < 200.0:
+        inner = 32
+    elif est_us < 500.0:
+        inner = 16
+    elif est_us < 1500.0:
+        inner = 8
+    else:
+        inner = 4
+
+    n_trials = 11
+    trial_us: List[float] = []
     for _ in range(n_trials):
         s.record()
         for _ in range(inner):

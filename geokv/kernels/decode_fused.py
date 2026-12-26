@@ -46,6 +46,15 @@ from ..quantize import canonical_device_key
 _DIRECT_STAGE1_CACHE: Dict[Tuple[Any, ...], Tuple[Any, Any, Any]] = {}
 _DIRECT_STAGE2_CACHE: Dict[Tuple[Any, ...], Tuple[Any, Any, Any]] = {}
 _DIRECT_DISPATCH_SUPPORTED: bool = True
+_DIRECT_CACHE_GEN: int = 0
+_EMPTY_DICT: Dict[str, Any] = {}
+_HAS_RAW_STREAM: bool = hasattr(torch._C, "_cuda_getCurrentRawStream")
+
+
+def _get_raw_stream(device: torch.device, dev_idx: int) -> int:
+    if _HAS_RAW_STREAM:
+        return int(torch._C._cuda_getCurrentRawStream(dev_idx))
+    return int(torch.cuda.current_stream(device).cuda_stream)
 
 
 def _hook_is_active(h: Any) -> bool:
@@ -90,8 +99,10 @@ def _cache_compiled_entry(compiled: Any) -> Optional[Tuple[Any, Any, Any]]:
 
 def clear_direct_kernel_cache() -> None:
     """Clear cached CompiledKernel fast-path handles (useful for tests/profiling)."""
+    global _DIRECT_CACHE_GEN
     _DIRECT_STAGE1_CACHE.clear()
     _DIRECT_STAGE2_CACHE.clear()
+    _DIRECT_CACHE_GEN += 1
 
 
 # ---------------------------------------------------------------------------
@@ -274,7 +285,7 @@ def _dec_lm2_selp(code2, V_C0: tl.constexpr, V_C1: tl.constexpr):
 
 
 @triton.autotune(configs=_BM_STAGE1_CONFIGS, key=["D4_PAD", "G_PAD", "HAS_MASK", "L_BUCKET"])
-@triton.jit(do_not_specialize=("sm_scale_log2",))
+@triton.jit(do_not_specialize=("L_q", "sm_scale_log2"))
 def _geokv_bm_stage1_kernel(
     Q_ptr,          # [BH, G, D] bf16 (raw Q!)
     S_k_ptr,        # [BH, D] bf16 (if HAS_S_K)
@@ -443,7 +454,7 @@ def _dec_lm3_shift(mag2_u32, sgn_shifted_u16, KC_LO: tl.constexpr, KC_HI: tl.con
 
 
 @triton.autotune(configs=_BM_STAGE1_CONFIGS, key=["D4_PAD", "G_PAD", "HAS_MASK", "L_BUCKET"])
-@triton.jit(do_not_specialize=("sm_scale_log2",))
+@triton.jit(do_not_specialize=("L_q", "sm_scale_log2"))
 def _geokv_bp_stage1_kernel(
     Q_ptr,
     S_k_ptr,
@@ -605,7 +616,7 @@ _VQ_STAGE1_CONFIGS = [
 
 
 @triton.autotune(configs=_VQ_STAGE1_CONFIGS, key=["D4_PAD", "G_PAD", "K_IS_2BIT", "HAS_MASK", "L_BUCKET"])
-@triton.jit(do_not_specialize=("sm_scale_log2",))
+@triton.jit(do_not_specialize=("L_q", "sm_scale_log2"))
 def _geokv_vq_stage1_kernel(
     Q_ptr,
     S_k_ptr,
@@ -772,7 +783,7 @@ def _geokv_vq_stage1_kernel(
 # ---------------------------------------------------------------------------
 
 @triton.autotune(configs=_VQ_STAGE1_CONFIGS, key=["D4_PAD", "D8_PAD", "G_PAD", "HAS_MASK", "L_BUCKET"])
-@triton.jit(do_not_specialize=("sm_scale_log2",))
+@triton.jit(do_not_specialize=("L_q", "sm_scale_log2"))
 def _geokv_vq8_stage1_kernel(
     Q_ptr,
     S_k_ptr,
@@ -1179,7 +1190,7 @@ def geokv_fused_decode_e2e(
     sm_scale_f = float(sm_scale)
     sm_log2 = sm_scale_f * 1.4426950408889634
     use_direct = _DIRECT_DISPATCH_SUPPORTED and (not _triton_hooks_active())
-    stream = torch.cuda.current_stream(device).cuda_stream if use_direct else 0
+    stream = _get_raw_stream(device, dev_idx) if use_direct else 0
 
     if has_mask:
         pad_t = (
@@ -1303,7 +1314,7 @@ def geokv_fused_decode_e2e(
     vss0 = vs_f.stride(0)
     pos0, pos1, pos2 = part_o.stride(0), part_o.stride(1), part_o.stride(2)
     plses0, plses1 = part_lse.stride(0), part_lse.stride(1)
-    lq_tag = _stride_tag(quant_len)
+    lq_tag = 0  # L_q is in do_not_specialize on all Stage 1 kernels
 
     # 1. KERNEL 1: Fused Q-Prologue + Vectorized Split-KV Stage 1 (with direct CompiledKernel fast path)
     if codec == "bm" or codec == "bp":
@@ -1516,7 +1527,7 @@ def geokv_fused_decode_e2e(
         try:
             k_run, k_fn, k_meta = cached2
             k_run(
-                bh, 1, 1, stream, k_fn, k_meta, {}, None, None,
+                bh, 1, 1, stream, k_fn, k_meta, _EMPTY_DICT, None, None,
                 q_f, part_o, part_lse, out_mat, muk_f, sv_f, muv_f,
                 ku_f, vu_f, pad_t, valid_t, sink_off_t, out,
                 qs0, qs1, pos0, pos1, pos2, plses0, plses1, oms0, oms1, oms2,
@@ -1543,4 +1554,262 @@ def geokv_fused_decode_e2e(
             entry = _cache_compiled_entry(c2)
             if entry is not None:
                 _DIRECT_STAGE2_CACHE[s2_key] = entry
+
     return out.view(b, h_kv, g, d)
+
+
+def try_build_fast_decode_plan(
+    cache: Any,
+    g: int,
+    splits: int,
+    l_bucket: int,
+    has_unquant: bool,
+) -> Optional[Tuple[Any, ...]]:
+    """Build a zero-churn per-layer cached launch plan after Stage 1 & 2 are compiled."""
+    if not _DIRECT_DISPATCH_SUPPORTED or _triton_hooks_active():
+        return None
+    if cache.quant_len <= 0 or cache.transform is None or cache.k_a is None or cache.v_a is None:
+        return None
+    if cache.k_scale is None or cache.v_scale is None:
+        return None
+
+    b = cache.batch_size
+    h_kv = cache.num_kv_heads
+    d = cache.head_dim
+    bh = b * h_kv
+    d4 = d >> 2
+    d8 = d >> 3
+    d_pad = 1 << (d - 1).bit_length()
+    d4_pad = max(16, 1 << (d4 - 1).bit_length())
+    d8_pad = d4_pad >> 1
+    g_pad = max(16, 1 << (g - 1).bit_length())
+    dev_idx = cache._dev_idx
+    pool = cache._scratch_pool
+    part_o, part_lse = pool.get_buffers(bh, splits, g, d)
+    raw_po = pool._part_o
+    raw_plse = pool._part_lse
+
+    tf = cache.transform
+    assets = cache.assets
+    codec = cache.config.codec
+    is_matrix = tf.mode in ("geom_kv", "geom_qkv")
+    if is_matrix:
+        if tf.m_k_q_perm is None or tf.m_v_out_perm is None:
+            return None
+        q_mat = tf.m_k_q_perm.view(bh, d, d).transpose(1, 2)
+        out_mat = tf.m_v_out_perm.view(bh, d, d).transpose(1, 2)
+        has_sk = False
+        sk_f = None
+        has_sv = False
+        sv_f = None
+    else:
+        q_mat = assets.r_perm_bf16_t
+        out_mat = assets.r_perm_bf16
+        has_sk = tf.s_k is not None
+        sk_f = tf.s_k.contiguous().view(bh, d) if has_sk else None
+        has_sv = tf.s_v is not None
+        sv_f = tf.s_v.contiguous().view(bh, d) if has_sv else None
+
+    has_muk = tf.mu_k is not None
+    muk_f = tf.mu_k.contiguous().view(bh, d) if has_muk else None
+    has_muv = tf.mu_v is not None
+    muv_f = tf.mu_v.contiguous().view(bh, d) if has_muv else None
+
+    ku_f = cache.unquant_k.view(bh, cache.unquant_k.shape[2], d) if (has_unquant and cache.unquant_k is not None) else None
+    vu_f = cache.unquant_v.view(bh, cache.unquant_v.shape[2], d) if (has_unquant and cache.unquant_v is not None) else None
+
+    qs0, qs1 = g * d, d
+    os0, os1 = g * d, d
+    qm_s0 = q_mat.stride(0) if is_matrix else 0
+    qm_s1 = q_mat.stride(1) if is_matrix else q_mat.stride(0)
+    qm_s2 = q_mat.stride(2) if is_matrix else q_mat.stride(1)
+    oms0 = out_mat.stride(0) if is_matrix else 0
+    oms1 = out_mat.stride(1) if is_matrix else out_mat.stride(0)
+    oms2 = out_mat.stride(2) if is_matrix else out_mat.stride(1)
+    kus0 = ku_f.stride(0) if ku_f is not None else 0
+    kus1 = ku_f.stride(1) if ku_f is not None else 0
+
+    ka_f = cache.k_a.view(bh, cache.k_a.shape[2], d4)
+    ks_f = cache.k_scale.view(bh, cache.k_scale.shape[2])
+    vs_f = cache.v_scale.view(bh, cache.v_scale.shape[2])
+    kas0, kas1 = ka_f.stride(0), ka_f.stride(1)
+    kss0 = ks_f.stride(0)
+    vss0 = vs_f.stride(0)
+    pos0, pos1, pos2 = part_o.stride(0), part_o.stride(1), part_o.stride(2)
+    plses0, plses1 = part_lse.stride(0), part_lse.stride(1)
+
+    ptr_or = q_mat.data_ptr() | out_mat.data_ptr() | ka_f.data_ptr() | ks_f.data_ptr() | vs_f.data_ptr() | part_o.data_ptr() | part_lse.data_ptr()
+    for t_opt in (sk_f, sv_f, muk_f, muv_f, ku_f, vu_f):
+        if t_opt is not None:
+            ptr_or |= t_opt.data_ptr()
+
+    if codec in ("bm", "bp"):
+        if cache.k_b is None:
+            return None
+        kb_f = cache.k_b.view(bh, cache.k_b.shape[2], d8)
+        va_f = cache.v_a.view(bh, cache.v_a.shape[2], d4)
+        kbs0, kbs1 = kb_f.stride(0), kb_f.stride(1)
+        vas0, vas1 = va_f.stride(0), va_f.stride(1)
+        ptr_or |= kb_f.data_ptr() | va_f.data_ptr()
+        if (ptr_or & 15) != 0:
+            return None
+        s1_key = (
+            dev_idx, torch.bfloat16, codec, h_kv, splits, g, g_pad, d, d_pad, d4, d4_pad, d8, d8_pad,
+            has_sk, is_matrix, False, l_bucket, 0,
+            _stride_tag(qs0), _stride_tag(qs1), _stride_tag(qm_s0), _stride_tag(qm_s1), _stride_tag(qm_s2),
+            _stride_tag(kas0), _stride_tag(kas1), _stride_tag(kbs0), _stride_tag(kbs1), _stride_tag(kss0),
+            _stride_tag(vas0), _stride_tag(vas1), _stride_tag(vss0),
+            _stride_tag(pos0), _stride_tag(pos1), _stride_tag(pos2), _stride_tag(plses0), _stride_tag(plses1),
+        )
+        c1 = _DIRECT_STAGE1_CACHE.get(s1_key)
+        if c1 is None:
+            return None
+        s1_kind = 0
+        s1_tensors = (q_mat, ka_f, kb_f, ks_f, va_f, vs_f, part_o, part_lse)
+        s1_strides = (qs0, qs1, qm_s0, qm_s1, qm_s2, kas0, kas1, kbs0, kbs1, kss0, vas0, vas1, vss0, pos0, pos1, pos2, plses0, plses1)
+    elif codec in ("vq", "vq_2b"):
+        tabs = assets.get_decode_tables(codec)
+        k_is_2b = codec == "vq_2b"
+        kb_f = ka_f if (k_is_2b or cache.k_b is None) else cache.k_b.view(bh, cache.k_b.shape[2], d8)
+        va_f = cache.v_a.view(bh, cache.v_a.shape[2], d4)
+        kbs0, kbs1 = kb_f.stride(0), kb_f.stride(1)
+        vas0, vas1 = va_f.stride(0), va_f.stride(1)
+        cb_k01, cb_k23, cb_v01, cb_v23 = tabs["k01"], tabs["k23"], tabs["v01"], tabs["v23"]
+        ptr_or |= kb_f.data_ptr() | va_f.data_ptr() | cb_k01.data_ptr() | cb_k23.data_ptr() | cb_v01.data_ptr() | cb_v23.data_ptr()
+        if (ptr_or & 15) != 0:
+            return None
+        s1_key = (
+            dev_idx, torch.bfloat16, codec, h_kv, splits, g, g_pad, d, d_pad, d4, d4_pad, d8, d8_pad,
+            has_sk, is_matrix, k_is_2b, False, l_bucket, 0,
+            _stride_tag(qs0), _stride_tag(qs1), _stride_tag(qm_s0), _stride_tag(qm_s1), _stride_tag(qm_s2),
+            _stride_tag(kas0), _stride_tag(kas1), _stride_tag(kbs0), _stride_tag(kbs1), _stride_tag(kss0),
+            _stride_tag(vas0), _stride_tag(vas1), _stride_tag(vss0),
+            _stride_tag(pos0), _stride_tag(pos1), _stride_tag(pos2), _stride_tag(plses0), _stride_tag(plses1),
+        )
+        c1 = _DIRECT_STAGE1_CACHE.get(s1_key)
+        if c1 is None:
+            return None
+        s1_kind = 1
+        s1_tensors = (q_mat, ka_f, kb_f, ks_f, va_f, vs_f, cb_k01, cb_k23, cb_v01, cb_v23, part_o, part_lse)
+        s1_strides = (qs0, qs1, qm_s0, qm_s1, qm_s2, kas0, kas1, kbs0, kbs1, kss0, vas0, vas1, vss0, pos0, pos1, pos2, plses0, plses1)
+    elif codec == "vq8":
+        if cache.k_b is None or cache.v_b is None:
+            return None
+        tabs = assets.get_decode_tables("vq8")
+        kb_f = cache.k_b.view(bh, cache.k_b.shape[2], d8)
+        va_f = cache.v_a.view(bh, cache.v_a.shape[2], d8)
+        vb_f = cache.v_b.view(bh, cache.v_b.shape[2], d8)
+        d8_dot_pad = max(16, d8_pad)
+        kbs0, kbs1 = kb_f.stride(0), kb_f.stride(1)
+        vas0, vas1 = va_f.stride(0), va_f.stride(1)
+        vbs0, vbs1 = vb_f.stride(0), vb_f.stride(1)
+        cb_k01, cb_k23 = tabs["k01"], tabs["k23"]
+        cb_v01, cb_v23, cb_v45, cb_v67 = tabs["v01"], tabs["v23"], tabs["v45"], tabs["v67"]
+        ptr_or |= (kb_f.data_ptr() | va_f.data_ptr() | vb_f.data_ptr()
+                   | cb_k01.data_ptr() | cb_k23.data_ptr() | cb_v01.data_ptr()
+                   | cb_v23.data_ptr() | cb_v45.data_ptr() | cb_v67.data_ptr())
+        if (ptr_or & 15) != 0:
+            return None
+        s1_key = (
+            dev_idx, torch.bfloat16, codec, h_kv, splits, g, g_pad, d, d_pad, d4, d4_pad, d8, d8_pad, d8_dot_pad,
+            has_sk, is_matrix, False, l_bucket, 0,
+            _stride_tag(qs0), _stride_tag(qs1), _stride_tag(qm_s0), _stride_tag(qm_s1), _stride_tag(qm_s2),
+            _stride_tag(kas0), _stride_tag(kas1), _stride_tag(kbs0), _stride_tag(kbs1), _stride_tag(kss0),
+            _stride_tag(vas0), _stride_tag(vas1), _stride_tag(vbs0), _stride_tag(vbs1), _stride_tag(vss0),
+            _stride_tag(pos0), _stride_tag(pos1), _stride_tag(pos2), _stride_tag(plses0), _stride_tag(plses1),
+        )
+        c1 = _DIRECT_STAGE1_CACHE.get(s1_key)
+        if c1 is None:
+            return None
+        s1_kind = 2
+        s1_tensors = (q_mat, ka_f, kb_f, ks_f, va_f, vb_f, vs_f, cb_k01, cb_k23, cb_v01, cb_v23, cb_v45, cb_v67, part_o, part_lse)
+        s1_strides = (qs0, qs1, qm_s0, qm_s1, qm_s2, kas0, kas1, kbs0, kbs1, kss0, vas0, vas1, vbs0, vbs1, vss0, pos0, pos1, pos2, plses0, plses1)
+    else:
+        return None
+
+    s2_key = (
+        dev_idx, torch.bfloat16, h_kv, splits, g, g_pad, d, d_pad,
+        True, is_matrix, has_muk, has_sv, has_muv, has_unquant, False, False,
+        _stride_tag(qs0), _stride_tag(qs1), _stride_tag(pos0), _stride_tag(pos1), _stride_tag(pos2),
+        _stride_tag(plses0), _stride_tag(plses1), _stride_tag(oms0), _stride_tag(oms1), _stride_tag(oms2),
+        _stride_tag(kus0), _stride_tag(kus1), _stride_tag(os0), _stride_tag(os1),
+    )
+    c2 = _DIRECT_STAGE2_CACHE.get(s2_key)
+    if c2 is None:
+        return None
+
+    plan_key = (_DIRECT_CACHE_GEN, cache._buf_version, g, splits, l_bucket, has_unquant)
+    s2_strides = (qs0, qs1, pos0, pos1, pos2, plses0, plses1, oms0, oms1, oms2, kus0, kus1, os0, os1)
+    return (
+        plan_key, raw_po, raw_plse, bh, splits, g, d, dev_idx,
+        s1_kind, c1, s1_tensors, s1_strides, sk_f,
+        c2, part_o, part_lse, out_mat, muk_f, sv_f, muv_f, ku_f, vu_f, s2_strides,
+    )
+
+
+def run_fast_decode_plan(
+    plan: Tuple[Any, ...],
+    q_3d: torch.Tensor,
+    quant_len: int,
+    sink_len: int,
+    l_u: int,
+    sm_scale_f: float,
+    device: torch.device,
+) -> Optional[torch.Tensor]:
+    """Execute pre-resolved 2-kernel Triton decode with minimal Python overhead (~20us)."""
+    global _DIRECT_DISPATCH_SUPPORTED
+    (
+        _plan_key, _raw_po, _raw_plse, bh, splits, g, d, dev_idx,
+        s1_kind, c1, s1_tensors, s1_strides, sk_f,
+        c2, part_o, part_lse, out_mat, muk_f, sv_f, muv_f, ku_f, vu_f, s2_strides,
+    ) = plan
+    out = torch.empty((bh, g, d), device=device, dtype=torch.bfloat16)
+    if (out.data_ptr() & 15) != 0:
+        return None
+    q_f = q_3d.view(bh, g, d)
+    sm_log2 = sm_scale_f * 1.4426950408889634
+    stream = _get_raw_stream(device, dev_idx)
+    sk_arg = q_f if sk_f is None else sk_f
+    k1_run, k1_fn, k1_meta = c1
+    k2_run, k2_fn, k2_meta = c2
+
+    try:
+        if s1_kind == 0:
+            q_mat, ka_f, kb_f, ks_f, va_f, vs_f, po, plse = s1_tensors
+            k1_run(
+                bh, splits, 1, stream, k1_fn, k1_meta, _EMPTY_DICT, None, None,
+                q_f, sk_arg, q_mat, ka_f, kb_f, ks_f, va_f, vs_f, q_f, q_f, po, plse,
+                *s1_strides, quant_len, sm_log2,
+            )
+        elif s1_kind == 1:
+            q_mat, ka_f, kb_f, ks_f, va_f, vs_f, cb_k01, cb_k23, cb_v01, cb_v23, po, plse = s1_tensors
+            k1_run(
+                bh, splits, 1, stream, k1_fn, k1_meta, _EMPTY_DICT, None, None,
+                q_f, sk_arg, q_mat, ka_f, kb_f, ks_f, va_f, vs_f,
+                cb_k01, cb_k23, cb_v01, cb_v23, q_f, q_f, po, plse,
+                *s1_strides, quant_len, sm_log2,
+            )
+        else:
+            q_mat, ka_f, kb_f, ks_f, va_f, vb_f, vs_f, cb_k01, cb_k23, cb_v01, cb_v23, cb_v45, cb_v67, po, plse = s1_tensors
+            k1_run(
+                bh, splits, 1, stream, k1_fn, k1_meta, _EMPTY_DICT, None, None,
+                q_f, sk_arg, q_mat, ka_f, kb_f, ks_f, va_f, vb_f, vs_f,
+                cb_k01, cb_k23, cb_v01, cb_v23, cb_v45, cb_v67, q_f, q_f, po, plse,
+                *s1_strides, quant_len, sm_log2,
+            )
+        k2_run(
+            bh, 1, 1, stream, k2_fn, k2_meta, _EMPTY_DICT, None, None,
+            q_f, part_o, part_lse, out_mat,
+            q_f if muk_f is None else muk_f,
+            q_f if sv_f is None else sv_f,
+            q_f if muv_f is None else muv_f,
+            q_f if ku_f is None else ku_f,
+            q_f if vu_f is None else vu_f,
+            q_f, q_f, q_f, out,
+            *s2_strides,
+            l_u, sink_len, quant_len, sm_scale_f, sm_log2,
+        )
+    except TypeError:
+        _DIRECT_DISPATCH_SUPPORTED = False
+        return None
+    return out

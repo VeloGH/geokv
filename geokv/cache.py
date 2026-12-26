@@ -12,7 +12,14 @@ import torch
 
 from .accounting import MemoryBreakdown, measure_torch_tensor_bytes
 from .config import GeoKVConfig
-from .kernels.decode_fused import DeviceScratchPool, geokv_fused_decode_e2e
+from .kernels import decode_fused as _df
+from .kernels.decode_fused import (
+    DeviceScratchPool,
+    _choose_num_splits_cached,
+    geokv_fused_decode_e2e,
+    run_fast_decode_plan,
+    try_build_fast_decode_plan,
+)
 from .quantize import (
     LayerTransformTorch,
     SharedGPUAssets,
@@ -117,6 +124,15 @@ class GeoKVLayerCache:
         self.transform: Optional[LayerTransformTorch] = None
         self._sink_offsets: Optional[torch.Tensor] = None  # [B] int32 for left-padded batches
         self.total_len = 0
+        self._dev_idx: int = torch.cuda.current_device() if device.index is None else int(device.index)
+        self._sm_count: int = torch.cuda.get_device_properties(device).multi_processor_count
+        self._scratch_pool: DeviceScratchPool = DeviceScratchPool.get(device)
+        self._buf_version: int = 0
+        self._fast_plan: Optional[Tuple] = None
+
+    def invalidate_decode_plan(self) -> None:
+        self._buf_version += 1
+        self._fast_plan = None
 
     @property
     def sink_k(self) -> Optional[torch.Tensor]:
@@ -182,6 +198,8 @@ class GeoKVLayerCache:
         self.k_a, self.k_b, self.k_scale = new_ka, new_kb, new_ks
         self.v_a, self.v_b, self.v_scale = new_va, new_vb, new_vs
         self.quant_cap = new_cap
+        self._buf_version += 1
+        self._fast_plan = None
 
     def _compute_encode_matrices(
         self,
@@ -324,6 +342,8 @@ class GeoKVLayerCache:
                     k_cat, v_cat, self.config, self.assets, eff_len, q_ref=q_ref,
                     token_start_offsets=fit_offsets,
                 )
+                self._buf_version += 1
+                self._fast_plan = None
             k_flush = k_cat[:, :, :n_flush, :]
             v_flush = v_cat[:, :, :n_flush, :]
             self._quantize_and_store_chunked(k_flush, v_flush, m_k_enc, m_v_enc)
@@ -439,6 +459,47 @@ class GeoKVLayerCache:
         if attention_mask is not None and pad_lens is None and valid_lens is None:
             pad_lens, valid_lens = parse_attention_mask_bounds(attention_mask, self.total_len)
 
+        # Ultra-low-overhead unmasked decode fast path (~20us Python vs ~90us full dispatch)
+        qlen = self.quant_len
+        if (
+            qlen > 0
+            and pad_lens is None
+            and valid_lens is None
+            and q_3d.dtype is torch.bfloat16
+            and q_3d.is_contiguous()
+            and (q_3d.data_ptr() & 15) == 0
+            and _df._DIRECT_DISPATCH_SUPPORTED
+            and not _df._triton_hooks_active()
+        ):
+            if num_splits is None:
+                if qlen <= 512:
+                    splits = 1
+                else:
+                    max_by_len = min(64, qlen >> 9)
+                    splits = _choose_num_splits_cached(
+                        b * self.num_kv_heads, max_by_len, qlen >= 16384, self._sm_count
+                    )
+            else:
+                splits = int(num_splits)
+            l_bucket = 0 if qlen < 4096 else (1 if qlen < 24576 else 2)
+            l_u = self.sink_len + self.local_len
+            has_unquant = l_u > 0 and self.unquant_k is not None and self.unquant_v is not None
+            plan = self._fast_plan
+            plan_key = (_df._DIRECT_CACHE_GEN, self._buf_version, g, splits, l_bucket, has_unquant)
+            pool = self._scratch_pool
+            if (
+                plan is not None
+                and plan[0] == plan_key
+                and plan[1] is pool._part_o
+                and plan[2] is pool._part_lse
+            ):
+                out_fast = run_fast_decode_plan(
+                    plan, q_3d, qlen, self.sink_len, l_u, scale, self.device
+                )
+                if out_fast is not None:
+                    out = out_fast.view(b, h_q, d)
+                    return out.unsqueeze(2) if has_seq1 else out
+
         q_g = q_3d.to(torch.bfloat16).view(b, self.num_kv_heads, g, d)
 
         out_g = geokv_fused_decode_e2e(
@@ -463,6 +524,22 @@ class GeoKVLayerCache:
             valid_lens=valid_lens,
             sink_offsets=self._sink_offsets,
         )
+
+        # Populate per-layer fast-path plan once kernels are compiled & cached
+        if qlen > 0 and pad_lens is None and valid_lens is None and q_3d.dtype is torch.bfloat16:
+            if num_splits is None:
+                if qlen <= 512:
+                    splits = 1
+                else:
+                    max_by_len = min(64, qlen >> 9)
+                    splits = _choose_num_splits_cached(
+                        b * self.num_kv_heads, max_by_len, qlen >= 16384, self._sm_count
+                    )
+            else:
+                splits = int(num_splits)
+            l_bucket = 0 if qlen < 4096 else (1 if qlen < 24576 else 2)
+            has_unquant = (self.sink_len + self.local_len) > 0 and self.unquant_k is not None and self.unquant_v is not None
+            self._fast_plan = try_build_fast_decode_plan(self, g, splits, l_bucket, has_unquant)
 
         out = out_g.to(q_3d.dtype).view(b, h_q, d)
         return out.unsqueeze(2) if has_seq1 else out
