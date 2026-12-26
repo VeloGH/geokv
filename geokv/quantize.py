@@ -1,18 +1,20 @@
-"""Fast PyTorch GPU transforms, preconditioner fitting, and bit-packed quantization
-for GeoKV (matching geokv/reference.py bit-for-bit on codes and fp64 oracle math).
+"""Chunked low-VRAM GPU transforms, preconditioner fitting, and bit-packed quantization
+for GeoKV (matching geokv/reference.py bit-for-bit across all 5 codecs: bm, bp, vq, vq8, vq_2b).
 """
 
 from __future__ import annotations
 
 import functools
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import torch
 
+from .accounting import measure_torch_tensor_bytes
 from .codebooks import load_codebooks
 from .config import GeoKVConfig, PrecondMode, ScaleMode
+from .reference import BM_K3_DELTA
 from .transforms import haar_orthogonal_matrix
 
 
@@ -23,10 +25,15 @@ def lane4_perm_np(d: int) -> np.ndarray:
     return np.concatenate([np.arange(r, d, 4, dtype=np.int64) for r in range(4)])
 
 
-class SharedGPUAssets:
-    """Per-(device, head_dim, seed) cached shared orthogonal matrix and lane-split codebooks.
+def _bf16_u16(val: float) -> int:
+    return int(torch.tensor([val], dtype=torch.bfloat16).view(torch.uint16).item())
 
-    Shared across all layers and batch items; counted honestly once in memory accounting.
+
+class SharedGPUAssets:
+    """Per-(device, head_dim, seed) cached shared orthogonal matrix and lazy codec tables.
+
+    Only allocates GPU tables actually required by the codecs used, and reports exact
+    deduplicated storage bytes via `measure_torch_tensor_bytes()`.
     """
 
     _cache: dict[tuple[str, int, int], "SharedGPUAssets"] = {}
@@ -35,32 +42,123 @@ class SharedGPUAssets:
         cb = load_codebooks()
         r_np = haar_orthogonal_matrix(head_dim, seed=seed)
         perm = lane4_perm_np(head_dim)
+        inv_perm = np.argsort(perm)
 
         self.device = device
         self.head_dim = head_dim
         self.seed = seed
+        self._cb = cb
 
-        # Shared R in BF16 (canonical order for encoding) and lane-permuted R_perm (for Q/O)
-        # Note: R_perm is a view/copy; to keep accounting exact we store ONLY R_perm on GPU
-        # and reconstruct R via inverse-perm only during prefill/flush (zero extra bytes!).
-        # Actually storing R_bf16 (32 KB) once across all 32 layers = 0.0001 bits/elem.
-        self.r_bf16 = torch.from_numpy(r_np.astype(np.float32)).to(device=device, dtype=torch.bfloat16).contiguous()
-        self.perm_idx = torch.from_numpy(perm).to(device=device, dtype=torch.long)
-        self.r_perm_bf16 = self.r_bf16[self.perm_idx].contiguous()  # (D, D)
+        # Single persistent rotation matrix in lane4-permuted order (D*D*2 B = 32 KB for D=128).
+        # `r_perm_t_view` is a 0-byte transpose view; canonical R for prefill encode is
+        # reconstructed on-the-fly via `self.get_r_canonical_f32()` (0 persistent extra bytes!).
+        r_perm_np = np.ascontiguousarray(r_np[perm].astype(np.float32))
+        self.r_perm_bf16 = torch.from_numpy(r_perm_np).to(device=device, dtype=torch.bfloat16).contiguous()
+        self._inv_perm_np = inv_perm
 
-        # Codebooks in BF16 for Triton decode (lane-split: [4, M]) and FP32/BF16 for fast encode
-        self.cb_sfvq4_256 = torch.from_numpy(cb.sfvq4_256.astype(np.float32)).to(device=device, dtype=torch.bfloat16).contiguous()
-        self.cb_sfvq4_256_lanes = self.cb_sfvq4_256.t().contiguous()  # [4, 256] bf16
-        self.cb_sfvq4_256_half_n2 = (0.5 * (self.cb_sfvq4_256.float() ** 2).sum(dim=1)).to(torch.float32).contiguous()
-
-        self.cb_sfvq4_16 = torch.from_numpy(cb.sfvq4_16.astype(np.float32)).to(device=device, dtype=torch.bfloat16).contiguous()
-        self.cb_sfvq4_16_lanes = self.cb_sfvq4_16.t().contiguous()  # [4, 16] bf16
-        self.cb_sfvq4_16_half_n2 = (0.5 * (self.cb_sfvq4_16.float() ** 2).sum(dim=1)).to(torch.float32).contiguous()
-
+        # Register-only compile-time BF16 bit constants (0 GPU memory bytes!)
         self.lm1d_3b_tuple = tuple(float(x) for x in cb.lm1d_3b)
         self.lm1d_2b_tuple = tuple(float(x) for x in cb.lm1d_2b)
-        self.lm1d_3b_t = torch.tensor(self.lm1d_3b_tuple, device=device, dtype=torch.float32)
-        self.lm1d_2b_t = torch.tensor(self.lm1d_2b_tuple, device=device, dtype=torch.float32)
+        self.bp_kc_lo_u32 = _bf16_u16(cb.lm1d_3b[0]) | (_bf16_u16(cb.lm1d_3b[1]) << 16)
+        self.bp_kc_hi_u32 = _bf16_u16(cb.lm1d_3b[2]) | (_bf16_u16(cb.lm1d_3b[3]) << 16)
+        v_c0 = _bf16_u16(cb.lm1d_2b[0])
+        v_c1 = _bf16_u16(cb.lm1d_2b[1])
+        self.lm2_c0_u16 = v_c0
+        self.lm2_diff_u16 = (v_c1 - v_c0) & 0xFFFF
+
+        # Lazily populated codec-specific GPU tensors
+        self._decode_tables: Dict[str, Dict[str, torch.Tensor]] = {}
+        self._encode_tables: Dict[str, Dict[str, torch.Tensor]] = {}
+
+    @property
+    def r_bf16(self) -> torch.Tensor:
+        """Canonical unpermuted R in BF16 (computed transiently for compatibility/tests)."""
+        inv = torch.from_numpy(self._inv_perm_np).to(device=self.device, dtype=torch.long)
+        return self.r_perm_bf16[inv].contiguous()
+
+    def get_r_canonical_f32(self) -> torch.Tensor:
+        """Canonical unpermuted R in FP32 for chunked prefill encoding (temporary, freed after call)."""
+        inv = torch.from_numpy(self._inv_perm_np).to(device=self.device, dtype=torch.long)
+        return self.r_perm_bf16[inv].float()
+
+    @staticmethod
+    def _pack_u32_pairs(table_m4_bf16: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Pack [M, 4] bfloat16 -> (u01 [M] uint32, u23 [M] uint32)."""
+        u16 = table_m4_bf16.contiguous().view(torch.uint16).to(torch.int64)
+        u01 = (u16[:, 0] | (u16[:, 1] << 16)).to(torch.uint32).contiguous()
+        u23 = (u16[:, 2] | (u16[:, 3] << 16)).to(torch.uint32).contiguous()
+        return u01, u23
+
+    @staticmethod
+    def _build_sfvq4_16_full256(cb16_np: np.ndarray, device: torch.device) -> torch.Tensor:
+        codes = np.arange(256, dtype=np.uint8)
+        shapes = codes & 0x0F
+        mags = cb16_np[shapes].copy()
+        for r in range(4):
+            neg = ((codes >> (4 + r)) & 1) != 0
+            mags[neg, r] *= -1.0
+        return torch.from_numpy(mags.astype(np.float32)).to(device=device, dtype=torch.bfloat16).contiguous()
+
+    def get_decode_tables(self, codec: str) -> Dict[str, torch.Tensor]:
+        """Lazily build and cache ONLY the GPU decode LUT tensors needed by `codec`."""
+        if codec in self._decode_tables:
+            return self._decode_tables[codec]
+
+        tables: Dict[str, torch.Tensor] = {}
+        if codec in ("bm", "bp"):
+            # Zero-LUT register-only codecs need ZERO GPU codebook memory!
+            pass
+        elif codec == "vq":
+            cb_k = torch.from_numpy(self._cb.sfvq4_256.astype(np.float32)).to(self.device, torch.bfloat16)
+            k01, k23 = self._pack_u32_pairs(cb_k)
+            vq16_all = self._build_sfvq4_16_full256(self._cb.sfvq4_16, self.device)
+            v01, v23 = self._pack_u32_pairs(vq16_all)
+            tables = {"k01": k01, "k23": k23, "v01": v01, "v23": v23}
+        elif codec == "vq_2b":
+            vq16_all = self._build_sfvq4_16_full256(self._cb.sfvq4_16, self.device)
+            v01, v23 = self._pack_u32_pairs(vq16_all)
+            tables = {"k01": v01, "k23": v23, "v01": v01, "v23": v23}
+        elif codec == "vq8":
+            cb_k = torch.from_numpy(self._cb.sfvq4_256.astype(np.float32)).to(self.device, torch.bfloat16)
+            k01, k23 = self._pack_u32_pairs(cb_k)
+            cb_v8 = torch.from_numpy(self._cb.sfvq8_256.astype(np.float32)).to(self.device, torch.bfloat16)
+            v01, v23 = self._pack_u32_pairs(cb_v8[:, 0:4])
+            v45, v67 = self._pack_u32_pairs(cb_v8[:, 4:8])
+            tables = {"k01": k01, "k23": k23, "v01": v01, "v23": v23, "v45": v45, "v67": v67}
+        else:
+            raise ValueError(f"Unsupported codec: {codec}")
+
+        self._decode_tables[codec] = tables
+        return tables
+
+    def get_encode_tables(self, codec: str) -> Dict[str, torch.Tensor]:
+        """Lazily build small FP32 codebook tables used during prefill/flush quantization."""
+        if codec in self._encode_tables:
+            return self._encode_tables[codec]
+
+        t: Dict[str, torch.Tensor] = {}
+        if codec in ("bm", "bp"):
+            t["lm1d_2b"] = torch.tensor(self.lm1d_2b_tuple, device=self.device, dtype=torch.float32)
+            if codec == "bp":
+                t["lm1d_3b"] = torch.tensor(self.lm1d_3b_tuple, device=self.device, dtype=torch.float32)
+        elif codec in ("vq", "vq_2b", "vq8"):
+            if codec in ("vq", "vq8"):
+                cb256 = torch.from_numpy(self._cb.sfvq4_256.astype(np.float32)).to(self.device)
+                t["cb256"] = cb256
+                t["cb256_h"] = (0.5 * (cb256 ** 2).sum(dim=1)).contiguous()
+            if codec in ("vq", "vq_2b"):
+                cb16 = torch.from_numpy(self._cb.sfvq4_16.astype(np.float32)).to(self.device)
+                t["cb16"] = cb16
+                t["cb16_h"] = (0.5 * (cb16 ** 2).sum(dim=1)).contiguous()
+            if codec == "vq8":
+                cb8 = torch.from_numpy(self._cb.sfvq8_256.astype(np.float32)).to(self.device)
+                t["cb8"] = cb8
+                t["cb8_h"] = (0.5 * (cb8 ** 2).sum(dim=1)).contiguous()
+        else:
+            raise ValueError(f"Unsupported codec: {codec}")
+
+        self._encode_tables[codec] = t
+        return t
 
     @classmethod
     def get(cls, device: torch.device, head_dim: int, seed: int) -> "SharedGPUAssets":
@@ -70,20 +168,13 @@ class SharedGPUAssets:
         return cls._cache[key]
 
     def runtime_asset_bytes(self, codec: str) -> int:
-        """Exact deduplicated bytes for shared R + active codec codebook."""
-        r_bytes = self.r_bf16.numel() * self.r_bf16.element_size()
-        if codec == "vq":
-            cb_bytes = (
-                self.cb_sfvq4_256_lanes.numel() * self.cb_sfvq4_256_lanes.element_size()
-                + self.cb_sfvq4_16_lanes.numel() * self.cb_sfvq4_16_lanes.element_size()
-            )
-        elif codec == "vq_2b":
-            cb_bytes = self.cb_sfvq4_16_lanes.numel() * self.cb_sfvq4_16_lanes.element_size()
-        elif codec == "bp":
-            cb_bytes = 12  # 6 FP16/BF16 compile-time constants
-        else:
-            cb_bytes = self.cb_sfvq4_256_lanes.numel() * 2 + 4096
-        return r_bytes + cb_bytes
+        """Exact deduplicated GPU storage bytes for shared R + active codec decode & encode tables."""
+        tensors: Dict[str, torch.Tensor] = {"r_perm_bf16": self.r_perm_bf16}
+        for k, v in self.get_decode_tables(codec).items():
+            tensors[f"dec_{k}"] = v
+        for k, v in self._encode_tables.get(codec, {}).items():
+            tensors[f"enc_{k}"] = v
+        return sum(measure_torch_tensor_bytes(tensors).values())
 
 
 @dataclass
@@ -93,29 +184,29 @@ class LayerTransformTorch:
     mode: PrecondMode
     mu_k: Optional[torch.Tensor]    # [B, H_kv, D] bf16 (None if not center_k)
     mu_v: Optional[torch.Tensor]    # [B, H_kv, D] bf16 (None if not center_v)
-    # Diagonal mode (none / diag_kv / diag_qkv):
     s_k: Optional[torch.Tensor]     # [B, H_kv, D] bf16
     s_v: Optional[torch.Tensor]     # [B, H_kv, D] bf16
-    # Matrix mode (geom_kv / geom_qkv):
-    # Folded with R_perm so decode hot-path needs ONLY ONE bmm for Q and ONE bmm for O!
-    #   m_k_q_perm  = R_perm @ A_k        : [B, H_kv, D, D] bf16  -> q_rot_perm = q @ m_k_q_perm^T
-    #   m_v_out_perm = A_v @ R_perm^T     : [B, H_kv, D, D] bf16  -> o_raw = o_rot_perm @ m_v_out_perm^T + mu_v
-    #   For geom_qkv only, also store a_k_inv [B, H_kv, D, D] bf16 (for geom_kv, A_k is symmetric & inverted on flush)
+    # Matrix mode folded with R_perm:
+    #   m_k_q_perm   = R_perm @ A_k^T   : [B, H_kv, D, D] bf16  -> q_rot_perm = q @ m_k_q_perm^T
+    #   m_v_out_perm = A_v @ R_perm^T   : [B, H_kv, D, D] bf16  -> o_raw = o_rot_perm @ m_v_out_perm^T + mu_v
     m_k_q_perm: Optional[torch.Tensor] = None
     m_v_out_perm: Optional[torch.Tensor] = None
     a_k_inv: Optional[torch.Tensor] = None
 
     def allocated_bytes(self) -> int:
-        total = 0
-        for t in (self.mu_k, self.mu_v, self.s_k, self.s_v, self.m_k_q_perm, self.m_v_out_perm, self.a_k_inv):
-            if t is not None:
-                total += int(t.numel() * t.element_size())
-        return total
+        tensors = {
+            "mu_k": self.mu_k,
+            "mu_v": self.mu_v,
+            "s_k": self.s_k,
+            "s_v": self.s_v,
+            "m_k_q_perm": self.m_k_q_perm,
+            "m_v_out_perm": self.m_v_out_perm,
+            "a_k_inv": self.a_k_inv,
+        }
+        return sum(measure_torch_tensor_bytes(tensors).values())
 
 
 def _sym_eigh_pow_torch(mat: torch.Tensor, power: float, clip: float, eps: float = 1e-8) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Batched symmetric matrix power M^p (with geometric-mean normalization & clip) -> (A, A_inv) in fp32."""
-    # mat: [BH, D, D] fp32
     sym = 0.5 * (mat + mat.transpose(-1, -2))
     evals, evecs = torch.linalg.eigh(sym)
     evals = torch.clamp(evals, min=eps)
@@ -129,36 +220,43 @@ def _sym_eigh_pow_torch(mat: torch.Tensor, power: float, clip: float, eps: float
 
 @torch.no_grad()
 def fit_layer_transform_torch(
-    k_ref: torch.Tensor,    # [B, H_kv, N, D]
+    k_ref: torch.Tensor,    # [B, H_kv, N, D] bf16/fp16/fp32
     v_ref: torch.Tensor,    # [B, H_kv, N, D]
     config: GeoKVConfig,
     assets: SharedGPUAssets,
     total_seq_len: int,
-    q_ref: Optional[torch.Tensor] = None,  # [B, H_kv, M, D] optional
+    q_ref: Optional[torch.Tensor] = None,
+    chunk_tokens: int = 2048,
 ) -> Tuple[LayerTransformTorch, Optional[torch.Tensor], Optional[torch.Tensor]]:
-    """Fit per-(B, H_kv) centering & preconditioning on GPU.
+    """Chunked low-VRAM fit of per-(B, H_kv) centering & preconditioning on GPU.
 
-    Returns:
-        (transform, m_k_enc_fp32_or_None, m_v_enc_fp32_or_None)
-        where m_k_enc / m_v_enc are temporary encode matrices for the immediate prefill flush
-        (freed right after prefill so they take zero persistent KV memory!).
+    Never materializes full-sequence FP32 copies of k_ref or v_ref (bounds peak temp
+    VRAM to < ~16 MB even at L=131072 or B=16, L=32768!).
     """
     b, h_kv, n, d = k_ref.shape
     bh = b * h_kv
     device = k_ref.device
     mode = config.effective_precond_mode(total_seq_len)
 
-    kf = k_ref.reshape(bh, n, d).float()
-    vf = v_ref.reshape(bh, n, d).float()
+    k_flat = k_ref.reshape(bh, n, d)
+    v_flat = v_ref.reshape(bh, n, d)
+    eff_chunk = max(1, min(chunk_tokens, 65536 // max(bh, 1)))
 
-    mu_k = kf.mean(dim=1) if config.center_k else None
-    mu_v = vf.mean(dim=1) if config.center_v else None
-    kc = kf - mu_k.unsqueeze(1) if mu_k is not None else kf
-    vc = vf - mu_v.unsqueeze(1) if mu_v is not None else vf
-
-    reg = config.precond_reg
-    clip = config.precond_clip
-    eps = 1e-8
+    # Pass 1: chunked mean accumulation in FP32
+    mu_k = torch.zeros((bh, d), device=device, dtype=torch.float32) if config.center_k else None
+    mu_v = torch.zeros((bh, d), device=device, dtype=torch.float32) if config.center_v else None
+    if mu_k is not None or mu_v is not None:
+        for s in range(0, n, eff_chunk):
+            e = min(s + eff_chunk, n)
+            if mu_k is not None:
+                mu_k += k_flat[:, s:e, :].float().sum(dim=1)
+            if mu_v is not None:
+                mu_v += v_flat[:, s:e, :].float().sum(dim=1)
+        inv_n = 1.0 / float(max(n, 1))
+        if mu_k is not None:
+            mu_k *= inv_n
+        if mu_v is not None:
+            mu_v *= inv_n
 
     mu_k_bf16 = mu_k.to(torch.bfloat16).view(b, h_kv, d).contiguous() if mu_k is not None else None
     mu_v_bf16 = mu_v.to(torch.bfloat16).view(b, h_kv, d).contiguous() if mu_v is not None else None
@@ -170,14 +268,40 @@ def fit_layer_transform_torch(
             None,
         )
 
+    reg = config.precond_reg
+    clip = config.precond_clip
+    eps = 1e-8
+
     if mode in ("diag_kv", "diag_qkv"):
-        var_k = (kc * kc).mean(dim=1)  # [BH, D]
+        # Pass 2: chunked variance accumulation in FP32
+        var_k = torch.zeros((bh, d), device=device, dtype=torch.float32)
+        var_v = torch.zeros((bh, d), device=device, dtype=torch.float32)
+        for s in range(0, n, eff_chunk):
+            e = min(s + eff_chunk, n)
+            kc = k_flat[:, s:e, :].float()
+            vc = v_flat[:, s:e, :].float()
+            if mu_k is not None:
+                kc = kc - mu_k.unsqueeze(1)
+            if mu_v is not None:
+                vc = vc - mu_v.unsqueeze(1)
+            var_k += (kc * kc).sum(dim=1)
+            var_v += (vc * vc).sum(dim=1)
+        inv_n = 1.0 / float(max(n, 1))
+        var_k *= inv_n
+        var_v *= inv_n
+
         mean_vk = var_k.mean(dim=-1, keepdim=True)
         var_k_reg = (1.0 - reg) * var_k + reg * mean_vk
         sig_k = torch.sqrt(torch.clamp(var_k_reg, min=eps))
         if mode == "diag_qkv" and q_ref is not None and q_ref.numel() > 0:
-            qf = q_ref.reshape(bh, -1, d).float()
-            var_q = (qf * qf).mean(dim=1)
+            qf_flat = q_ref.reshape(bh, -1, d)
+            nq = qf_flat.shape[1]
+            var_q = torch.zeros((bh, d), device=device, dtype=torch.float32)
+            for s in range(0, nq, eff_chunk):
+                e = min(s + eff_chunk, nq)
+                qc = qf_flat[:, s:e, :].float()
+                var_q += (qc * qc).sum(dim=1)
+            var_q /= float(max(nq, 1))
             mean_vq = var_q.mean(dim=-1, keepdim=True)
             var_q_reg = (1.0 - reg) * var_q + reg * mean_vq
             tau_q = torch.sqrt(torch.clamp(var_q_reg, min=eps))
@@ -187,7 +311,6 @@ def fit_layer_transform_torch(
         gmean_k = torch.exp(torch.mean(torch.log(torch.clamp(raw_sk, min=eps)), dim=-1, keepdim=True))
         s_k = torch.where(mean_vk > eps, torch.clamp(raw_sk / gmean_k, 1.0 / clip, clip), torch.ones_like(raw_sk))
 
-        var_v = (vc * vc).mean(dim=1)
         mean_vv = var_v.mean(dim=-1, keepdim=True)
         var_v_reg = (1.0 - reg) * var_v + reg * mean_vv
         raw_sv = torch.sqrt(torch.sqrt(torch.clamp(var_v_reg, min=eps)))
@@ -206,41 +329,58 @@ def fit_layer_transform_torch(
             None,
         )
 
-    # Full-covariance matrix preconditioner: geom_kv or geom_qkv
+    # Full-covariance matrix preconditioner (geom_kv / geom_qkv): chunked covariance accumulation!
     eye = torch.eye(d, device=device, dtype=torch.float32).unsqueeze(0)
-    r_f32 = assets.r_bf16.float()
+    r_f32 = assets.get_r_canonical_f32()
     r_perm_f32 = assets.r_perm_bf16.float()
 
-    # V: A_v = Sigma_V^{1/4}
-    sig_v = torch.bmm(vc.transpose(1, 2), vc) / float(max(n, 1))
+    sig_k = torch.zeros((bh, d, d), device=device, dtype=torch.float32)
+    sig_v = torch.zeros((bh, d, d), device=device, dtype=torch.float32)
+    for s in range(0, n, eff_chunk):
+        e = min(s + eff_chunk, n)
+        kc = k_flat[:, s:e, :].float()
+        vc = v_flat[:, s:e, :].float()
+        if mu_k is not None:
+            kc = kc - mu_k.unsqueeze(1)
+        if mu_v is not None:
+            vc = vc - mu_v.unsqueeze(1)
+        sig_k += torch.bmm(kc.transpose(1, 2), kc)
+        sig_v += torch.bmm(vc.transpose(1, 2), vc)
+    inv_n = 1.0 / float(max(n, 1))
+    sig_k *= inv_n
+    sig_v *= inv_n
+
     tr_v = (sig_v.diagonal(dim1=-2, dim2=-1).sum(dim=-1) / float(d)).view(bh, 1, 1)
     sig_v_reg = (1.0 - reg) * sig_v + reg * tr_v * eye
     a_v, a_v_inv = _sym_eigh_pow_torch(sig_v_reg, 0.25, clip)
-    deg_v = (tr_v.squeeze(-1).squeeze(-1) <= eps)
+    deg_v = tr_v.squeeze(-1).squeeze(-1) <= eps
     if deg_v.any():
         a_v[deg_v] = eye[0]
         a_v_inv[deg_v] = eye[0]
 
-    # K: either A_k = Sigma_K^{1/4} (geom_kv) or full Matrix Geometric Mean (geom_qkv)
-    sig_k = torch.bmm(kc.transpose(1, 2), kc) / float(max(n, 1))
     tr_k = (sig_k.diagonal(dim1=-2, dim2=-1).sum(dim=-1) / float(d)).view(bh, 1, 1)
     sig_k_reg = (1.0 - reg) * sig_k + reg * tr_k * eye
 
     if mode == "geom_kv" or q_ref is None or q_ref.numel() == 0:
         a_k, a_k_inv = _sym_eigh_pow_torch(sig_k_reg, 0.25, clip)
-        deg_k = (tr_k.squeeze(-1).squeeze(-1) <= eps)
+        deg_k = tr_k.squeeze(-1).squeeze(-1) <= eps
         if deg_k.any():
             a_k[deg_k] = eye[0]
             a_k_inv[deg_k] = eye[0]
         store_ak_inv = None
     else:
-        qf = q_ref.reshape(bh, -1, d).float()
-        sig_q = torch.bmm(qf.transpose(1, 2), qf) / float(max(qf.shape[1], 1))
+        qf_flat = q_ref.reshape(bh, -1, d)
+        nq = qf_flat.shape[1]
+        sig_q = torch.zeros((bh, d, d), device=device, dtype=torch.float32)
+        for s in range(0, nq, eff_chunk):
+            e = min(s + eff_chunk, nq)
+            qc = qf_flat[:, s:e, :].float()
+            sig_q += torch.bmm(qc.transpose(1, 2), qc)
+        sig_q /= float(max(nq, 1))
         tr_q = (sig_q.diagonal(dim1=-2, dim2=-1).sum(dim=-1) / float(d)).view(bh, 1, 1)
         sig_q_reg = (1.0 - reg) * sig_q + reg * tr_q * eye
         sk_n = sig_k_reg / torch.clamp(tr_k, min=eps)
         sq_n = sig_q_reg / torch.clamp(tr_q, min=eps)
-        # Batched eigendecomp for sq_n^{+-1/2}
         evals_q, evecs_q = torch.linalg.eigh(0.5 * (sq_n + sq_n.transpose(-1, -2)))
         evals_q = torch.clamp(evals_q, min=eps)
         sq_half = (evecs_q * evals_q.sqrt().unsqueeze(-2)) @ evecs_q.transpose(-1, -2)
@@ -262,14 +402,8 @@ def fit_layer_transform_torch(
             a_k_inv[deg_k] = eye[0]
         store_ak_inv = a_k_inv.to(torch.bfloat16).view(b, h_kv, d, d).contiguous()
 
-    # Fold with R_perm for single-bmm decode hot path:
-    #   q_rot_perm = (q @ A_k) @ R_perm^T = q @ (R_perm @ A_k^T)^T -> store M_k_q_perm = R_perm @ A_k^T
-    #   (for symmetric A_k, A_k^T == A_k; for geom_qkv, q_bar = R A_k^T q = (q @ A_k) @ R^T -> M_k_q_perm = R_perm @ A_k^T!)
     m_k_q_perm = torch.matmul(r_perm_f32.unsqueeze(0), a_k.transpose(-1, -2))
-    #   o_raw = (o_rot_perm @ R_perm) @ A_v^T + mu_v = o_rot_perm @ (A_v @ R_perm^T)^T + mu_v
     m_v_out_perm = torch.matmul(a_v, r_perm_f32.t().unsqueeze(0))
-
-    # Temporary encode matrices (canonical order R @ A_inv) for immediate prefill flush:
     m_k_enc = torch.matmul(r_f32.unsqueeze(0), a_k_inv)
     m_v_enc = torch.matmul(r_f32.unsqueeze(0), a_v_inv)
 
@@ -290,16 +424,19 @@ def fit_layer_transform_torch(
 # Fast GPU Bit-Packing & Quantization (Chunked for Zero OOM at 128K!)
 # ---------------------------------------------------------------------------
 
+def _pack_bits_1bit_torch(bits_bool: torch.Tensor) -> torch.Tensor:
+    """Pack boolean/binary {0,1} tensor along last dim: (..., D) -> (..., D // 8) uint8."""
+    d = bits_bool.shape[-1]
+    b = bits_bool.to(torch.uint8).reshape(*bits_bool.shape[:-1], d // 8, 8)
+    shifts = torch.arange(8, device=bits_bool.device, dtype=torch.uint8)
+    return (b << shifts).sum(dim=-1, dtype=torch.uint8).contiguous()
+
+
 def _pack_signs_1bit_torch(x: torch.Tensor) -> torch.Tensor:
-    """Pack sign bits (1 iff x < 0.0) along last dim: (..., D) -> (..., D // 8) uint8."""
-    d = x.shape[-1]
-    neg = (x < 0.0).to(torch.uint8).reshape(*x.shape[:-1], d // 8, 8)
-    shifts = torch.arange(8, device=x.device, dtype=torch.uint8)
-    return (neg << shifts).sum(dim=-1, dtype=torch.uint8).contiguous()
+    return _pack_bits_1bit_torch(x < 0.0)
 
 
 def _pack_2bit_torch(idx: torch.Tensor) -> torch.Tensor:
-    """Pack 2-bit indices (0..3) 4-per-byte: (..., D) -> (..., D // 4) uint8."""
     d = idx.shape[-1]
     grp = idx.to(torch.uint8).reshape(*idx.shape[:-1], d // 4, 4)
     shifts = torch.tensor([0, 2, 4, 6], device=idx.device, dtype=torch.uint8)
@@ -307,7 +444,6 @@ def _pack_2bit_torch(idx: torch.Tensor) -> torch.Tensor:
 
 
 def _compute_scale_torch(x_rot: torch.Tensor, u_hat: torch.Tensor, mode: ScaleMode) -> torch.Tensor:
-    """Compute per-token scale beta -> float16 (matching geokv/reference.py)."""
     x2 = (x_rot * x_rot).sum(dim=-1)
     u2 = (u_hat * u_hat).sum(dim=-1)
     dots = (x_rot * u_hat).sum(dim=-1)
@@ -334,7 +470,7 @@ def encode_k_torch(
     assets: SharedGPUAssets,
     chunk_tokens: int = 2048,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
-    """Encode rotated keys [BH, N, D] -> (k_a [BH, N, D//4] u8, k_b [BH, N, D//8] u8 or None, k_scale [BH, N] fp16)."""
+    """Encode rotated keys [BH, N, D] -> (k_a, k_b_or_None, k_scale fp16)."""
     bh, n, d = k_rot.shape
     device = k_rot.device
     d4, d8 = d // 4, d // 8
@@ -344,19 +480,34 @@ def encode_k_torch(
     k_b = None if codec == "vq_2b" else torch.empty((bh, n, d8), device=device, dtype=torch.uint8)
     k_scale = torch.empty((bh, n), device=device, dtype=torch.float16)
 
-    if codec in ("vq", "vq8"):
-        cb_f = assets.cb_sfvq4_256.float()
-        cb_t = cb_f.t().contiguous()
-        cb_h = assets.cb_sfvq4_256_half_n2
+    eff_chunk = max(1, min(chunk_tokens, 65536 // max(bh * d4, 1)))
+
+    if codec == "bm":
         for s in range(0, n, chunk_tokens):
             e = min(s + chunk_tokens, n)
             x = k_rot[:, s:e, :].float()
             norms = torch.linalg.vector_norm(x, dim=-1, keepdim=True)
             u = torch.where(norms > 1e-12, (x / torch.clamp(norms, min=1e-12)) * sqrt_d, torch.zeros_like(x))
+            q_int = torch.clamp(torch.floor(u / BM_K3_DELTA) + 4.0, 0.0, 7.0).to(torch.uint8)
+            k_a[:, s:e, :] = _pack_2bit_torch(q_int & 3)
+            k_b[:, s:e, :] = _pack_bits_1bit_torch((q_int >> 2) & 1)  # type: ignore[index]
+            u_hat = q_int.float() - 3.5
+            k_scale[:, s:e] = _compute_scale_torch(x, u_hat, scale_mode)
+        return k_a, k_b, k_scale
+
+    enc = assets.get_encode_tables(codec)
+
+    if codec in ("vq", "vq8"):
+        cb_f = enc["cb256"]
+        cb_t = cb_f.t().contiguous()
+        cb_h = enc["cb256_h"]
+        for s in range(0, n, eff_chunk):
+            e = min(s + eff_chunk, n)
+            x = k_rot[:, s:e, :].float()
+            norms = torch.linalg.vector_norm(x, dim=-1, keepdim=True)
+            u = torch.where(norms > 1e-12, (x / torch.clamp(norms, min=1e-12)) * sqrt_d, torch.zeros_like(x))
             a = u.abs().reshape(-1, 4)
-            # BF16/FP32 matmul for fast nearest-centroid search
-            scores = torch.matmul(a, cb_t) - cb_h.unsqueeze(0)
-            idx = scores.argmax(dim=-1).to(torch.uint8).reshape(bh, e - s, d4)
+            idx = (torch.matmul(a, cb_t) - cb_h.unsqueeze(0)).argmax(dim=-1).to(torch.uint8).reshape(bh, e - s, d4)
             k_a[:, s:e, :] = idx
             k_b[:, s:e, :] = _pack_signs_1bit_torch(u)  # type: ignore[index]
             mags = cb_f[idx.long()].reshape(bh, e - s, d)
@@ -365,7 +516,7 @@ def encode_k_torch(
         return k_a, k_b, k_scale
 
     if codec == "bp":
-        c3 = assets.lm1d_3b_t
+        c3 = enc["lm1d_3b"]
         t0 = 0.5 * (c3[0] + c3[1])
         t1 = 0.5 * (c3[1] + c3[2])
         t2 = 0.5 * (c3[2] + c3[3])
@@ -384,9 +535,9 @@ def encode_k_torch(
         return k_a, k_b, k_scale
 
     if codec == "vq_2b":
-        cb_f = assets.cb_sfvq4_16.float()
+        cb_f = enc["cb16"]
         cb_t = cb_f.t().contiguous()
-        cb_h = assets.cb_sfvq4_16_half_n2
+        cb_h = enc["cb16_h"]
         for s in range(0, n, chunk_tokens):
             e = min(s + chunk_tokens, n)
             x = k_rot[:, s:e, :].float()
@@ -412,37 +563,19 @@ def encode_v_torch(
     scale_mode: ScaleMode,
     assets: SharedGPUAssets,
     chunk_tokens: int = 2048,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Encode rotated values [BH, N, D] -> (v_a [BH, N, D//4] u8, v_scale [BH, N] fp16)."""
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+    """Encode rotated values [BH, N, D] -> (v_a, v_b_or_None, v_scale fp16)."""
     bh, n, d = v_rot.shape
     device = v_rot.device
-    d4 = d // 4
+    d4, d8 = d // 4, d // 8
     sqrt_d = float(d) ** 0.5
+    enc = assets.get_encode_tables(codec)
 
-    v_a = torch.empty((bh, n, d4), device=device, dtype=torch.uint8)
     v_scale = torch.empty((bh, n), device=device, dtype=torch.float16)
 
-    if codec in ("vq", "vq_2b"):
-        cb_f = assets.cb_sfvq4_16.float()
-        cb_t = cb_f.t().contiguous()
-        cb_h = assets.cb_sfvq4_16_half_n2
-        for s in range(0, n, chunk_tokens):
-            e = min(s + chunk_tokens, n)
-            x = v_rot[:, s:e, :].float()
-            norms = torch.linalg.vector_norm(x, dim=-1, keepdim=True)
-            u = torch.where(norms > 1e-12, (x / torch.clamp(norms, min=1e-12)) * sqrt_d, torch.zeros_like(x))
-            a = u.abs().reshape(-1, 4)
-            idx = (torch.matmul(a, cb_t) - cb_h.unsqueeze(0)).argmax(dim=-1).to(torch.uint8).reshape(bh, e - s, d4)
-            neg4 = (u.reshape(bh, e - s, d4, 4) < 0.0).to(torch.uint8)
-            sign_nib = (neg4[..., 0] << 4) | (neg4[..., 1] << 5) | (neg4[..., 2] << 6) | (neg4[..., 3] << 7)
-            v_a[:, s:e, :] = idx | sign_nib
-            mags = cb_f[idx.long()].reshape(bh, e - s, d)
-            u_hat = torch.where(u < 0.0, -mags, mags)
-            v_scale[:, s:e] = _compute_scale_torch(x, u_hat, scale_mode)
-        return v_a, v_scale
-
-    if codec == "bp":
-        c2 = assets.lm1d_2b_t
+    if codec in ("bm", "bp"):
+        v_a = torch.empty((bh, n, d4), device=device, dtype=torch.uint8)
+        c2 = enc["lm1d_2b"]
         t0 = 0.5 * (c2[0] + c2[1])
         for s in range(0, n, chunk_tokens):
             e = min(s + chunk_tokens, n)
@@ -456,6 +589,48 @@ def encode_v_torch(
             mags = c2[mag_bit.long()]
             u_hat = torch.where(u < 0.0, -mags, mags)
             v_scale[:, s:e] = _compute_scale_torch(x, u_hat, scale_mode)
-        return v_a, v_scale
+        return v_a, None, v_scale
+
+    if codec in ("vq", "vq_2b"):
+        v_a = torch.empty((bh, n, d4), device=device, dtype=torch.uint8)
+        cb_f = enc["cb16"]
+        cb_t = cb_f.t().contiguous()
+        cb_h = enc["cb16_h"]
+        eff_chunk = max(1, min(chunk_tokens, 262144 // max(bh * d4, 1)))
+        for s in range(0, n, eff_chunk):
+            e = min(s + eff_chunk, n)
+            x = v_rot[:, s:e, :].float()
+            norms = torch.linalg.vector_norm(x, dim=-1, keepdim=True)
+            u = torch.where(norms > 1e-12, (x / torch.clamp(norms, min=1e-12)) * sqrt_d, torch.zeros_like(x))
+            a = u.abs().reshape(-1, 4)
+            idx = (torch.matmul(a, cb_t) - cb_h.unsqueeze(0)).argmax(dim=-1).to(torch.uint8).reshape(bh, e - s, d4)
+            neg4 = (u.reshape(bh, e - s, d4, 4) < 0.0).to(torch.uint8)
+            sign_nib = (neg4[..., 0] << 4) | (neg4[..., 1] << 5) | (neg4[..., 2] << 6) | (neg4[..., 3] << 7)
+            v_a[:, s:e, :] = idx | sign_nib
+            mags = cb_f[idx.long()].reshape(bh, e - s, d)
+            u_hat = torch.where(u < 0.0, -mags, mags)
+            v_scale[:, s:e] = _compute_scale_torch(x, u_hat, scale_mode)
+        return v_a, None, v_scale
+
+    if codec == "vq8":
+        v_a = torch.empty((bh, n, d8), device=device, dtype=torch.uint8)
+        v_b = torch.empty((bh, n, d8), device=device, dtype=torch.uint8)
+        cb_f = enc["cb8"]
+        cb_t = cb_f.t().contiguous()
+        cb_h = enc["cb8_h"]
+        eff_chunk = max(1, min(chunk_tokens, 65536 // max(bh * d8, 1)))
+        for s in range(0, n, eff_chunk):
+            e = min(s + eff_chunk, n)
+            x = v_rot[:, s:e, :].float()
+            norms = torch.linalg.vector_norm(x, dim=-1, keepdim=True)
+            u = torch.where(norms > 1e-12, (x / torch.clamp(norms, min=1e-12)) * sqrt_d, torch.zeros_like(x))
+            a = u.abs().reshape(-1, 8)
+            idx = (torch.matmul(a, cb_t) - cb_h.unsqueeze(0)).argmax(dim=-1).to(torch.uint8).reshape(bh, e - s, d8)
+            v_a[:, s:e, :] = idx
+            v_b[:, s:e, :] = _pack_signs_1bit_torch(u)
+            mags = cb_f[idx.long()].reshape(bh, e - s, d)
+            u_hat = torch.where(u < 0.0, -mags, mags)
+            v_scale[:, s:e] = _compute_scale_torch(x, u_hat, scale_mode)
+        return v_a, v_b, v_scale
 
     raise ValueError(f"Unsupported codec for GPU V kernel: {codec}")

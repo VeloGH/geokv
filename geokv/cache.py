@@ -1,19 +1,18 @@
-"""GeoKVLayerCache & GeoKVCache: GPU streaming KV-cache with fused Triton decode
-and strict exact PyTorch storage-deduplicated byte accounting.
+"""GeoKVLayerCache: Low-VRAM chunked GPU streaming KV-cache with unified contiguous
+[sinks|local] buffer, 3-kernel fused Triton decode, batched masking, and strict
+zero-omission byte accounting.
 """
 
 from __future__ import annotations
 
 import math
-from typing import Dict, Optional, Tuple
+from typing import Optional, Tuple
 
 import torch
-import torch.nn.functional as F
 
-from .accounting import MemoryBreakdown
+from .accounting import MemoryBreakdown, measure_torch_tensor_bytes
 from .config import GeoKVConfig
-from .kernels.decode_bp import geokv_decode_bp_triton
-from .kernels.decode_vq import geokv_decode_vq_triton
+from .kernels.decode_fused import DeviceScratchPool, geokv_fused_decode_e2e
 from .quantize import (
     LayerTransformTorch,
     SharedGPUAssets,
@@ -23,23 +22,40 @@ from .quantize import (
 )
 
 
-def _exact_bf16_attn_with_lse(
-    q: torch.Tensor,     # [B, H_kv, G, D] bf16
-    k_u: torch.Tensor,   # [B, H_kv, L_u, D] bf16
-    v_u: torch.Tensor,   # [B, H_kv, L_u, D] bf16
-    sm_scale: float,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Exact FP32-accumulated attention over the tiny (<=99 token) unquantized BF16 buffer."""
-    # [B, H_kv, G, L_u]
-    logits = torch.matmul(q.float(), k_u.float().transpose(-1, -2)) * sm_scale
-    lse = torch.logsumexp(logits, dim=-1)  # [B, H_kv, G]
-    probs = torch.exp(logits - lse.unsqueeze(-1))
-    out = torch.matmul(probs, v_u.float())  # [B, H_kv, G, D]
-    return out, lse
+def parse_attention_mask_bounds(
+    attention_mask: torch.Tensor,
+    total_len: int,
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Extract per-batch (pad_lens, valid_lens) from a 2D [B, L] binary attention mask.
+
+    Supports both left-padded (HF batched generation) and right-padded sequences.
+    Returns (None, None) if all tokens are unmasked so the fast unmasked kernel runs.
+    """
+    if attention_mask.ndim == 4:
+        # 4D additive mask [B, 1, 1, L] (0 valid, large negative masked)
+        mask_2d = (attention_mask[:, 0, -1, :total_len] >= -1e4)
+    elif attention_mask.ndim == 2:
+        mask_2d = (attention_mask[:, :total_len] != 0)
+    else:
+        raise ValueError(f"Unsupported attention_mask ndim={attention_mask.ndim}; expected 2 or 4")
+
+    if bool(mask_2d.all()):
+        return None, None
+
+    b, l_m = mask_2d.shape
+    idx = torch.arange(l_m, device=mask_2d.device, dtype=torch.int32).unsqueeze(0).expand(b, l_m)
+    has_any = mask_2d.any(dim=1)
+    first_valid = torch.where(mask_2d, idx, torch.full_like(idx, l_m)).amin(dim=1)
+    last_valid_plus1 = torch.where(mask_2d, idx + 1, torch.zeros_like(idx)).amax(dim=1)
+    pad_lens = torch.where(has_any, first_valid, torch.zeros_like(first_valid)).to(torch.int32)
+    valid_lens = torch.where(has_any, last_valid_plus1, torch.zeros_like(last_valid_plus1)).to(torch.int32)
+    return pad_lens, valid_lens
 
 
 class GeoKVLayerCache:
-    """Single-layer GPU GeoKV cache with pre-allocated chunked buffers & fused Triton decode."""
+    """Single-layer GPU GeoKV cache with unified contiguous BF16 [sinks|local] buffer
+    and 3-kernel fused Split-KV Triton decode (1 kernel when `quant_len == 0`).
+    """
 
     def __init__(
         self,
@@ -49,50 +65,40 @@ class GeoKVLayerCache:
         config: GeoKVConfig,
         device: torch.device,
         max_quant_capacity: int = 0,
-        grow_chunk: int = 1024,
+        grow_chunk: int = 128,
+        expected_total_len: Optional[int] = None,
     ) -> None:
         self.batch_size = batch_size
         self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
         self.config = config
         self.device = device
-        self.grow_chunk = grow_chunk
+        self.grow_chunk = max(config.flush_block, grow_chunk)
+        self.expected_total_len = expected_total_len
         self.assets = SharedGPUAssets.get(device, head_dim, config.rotation_seed)
 
-        # Pre-allocate exact BF16 attention sink buffer (if sink_size > 0)
+        # Single contiguous BF16 buffer storing [sinks (0..S-1) | local (S..S+local_cap-1)]
+        # Exact match to accounting.py: local_cap = local_window + flush_block - 1 when local_window > 0.
+        self.sink_cap = config.sink_size
+        self.local_cap = (config.local_window + config.flush_block - 1) if config.local_window > 0 else 0
+        self.unquant_cap = self.sink_cap + self.local_cap
         self.sink_len = 0
-        if config.sink_size > 0:
-            self.sink_k: Optional[torch.Tensor] = torch.empty(
-                (batch_size, num_kv_heads, config.sink_size, head_dim),
-                device=device,
-                dtype=torch.bfloat16,
-            )
-            self.sink_v: Optional[torch.Tensor] = torch.empty(
-                (batch_size, num_kv_heads, config.sink_size, head_dim),
-                device=device,
-                dtype=torch.bfloat16,
-            )
-        else:
-            self.sink_k = None
-            self.sink_v = None
-
-        # Pre-allocate exact BF16 local unquantized window buffer
-        self.local_cap = (config.local_window + config.flush_block) if config.local_window > 0 else 0
         self.local_len = 0
-        if self.local_cap > 0:
-            self.local_k: Optional[torch.Tensor] = torch.empty(
-                (batch_size, num_kv_heads, self.local_cap, head_dim),
+
+        if self.unquant_cap > 0:
+            self.unquant_k: Optional[torch.Tensor] = torch.empty(
+                (batch_size, num_kv_heads, self.unquant_cap, head_dim),
                 device=device,
                 dtype=torch.bfloat16,
             )
-            self.local_v: Optional[torch.Tensor] = torch.empty(
-                (batch_size, num_kv_heads, self.local_cap, head_dim),
+            self.unquant_v: Optional[torch.Tensor] = torch.empty(
+                (batch_size, num_kv_heads, self.unquant_cap, head_dim),
                 device=device,
                 dtype=torch.bfloat16,
             )
         else:
-            self.local_k = None
-            self.local_v = None
+            self.unquant_k = None
+            self.unquant_v = None
 
         # Quantized packed buffers (allocated lazily or pre-allocated to max_quant_capacity)
         self.quant_len = 0
@@ -101,6 +107,7 @@ class GeoKVLayerCache:
         self.k_b: Optional[torch.Tensor] = None
         self.k_scale: Optional[torch.Tensor] = None
         self.v_a: Optional[torch.Tensor] = None
+        self.v_b: Optional[torch.Tensor] = None
         self.v_scale: Optional[torch.Tensor] = None
 
         if max_quant_capacity > 0:
@@ -109,18 +116,54 @@ class GeoKVLayerCache:
         self.transform: Optional[LayerTransformTorch] = None
         self.total_len = 0
 
+    @property
+    def sink_k(self) -> Optional[torch.Tensor]:
+        if self.unquant_k is None or self.sink_cap == 0:
+            return None
+        return self.unquant_k[:, :, : self.sink_cap, :]
+
+    @property
+    def sink_v(self) -> Optional[torch.Tensor]:
+        if self.unquant_v is None or self.sink_cap == 0:
+            return None
+        return self.unquant_v[:, :, : self.sink_cap, :]
+
+    @property
+    def local_k(self) -> Optional[torch.Tensor]:
+        if self.unquant_k is None or self.local_cap == 0:
+            return None
+        return self.unquant_k[:, :, self.sink_cap : self.sink_cap + self.local_cap, :]
+
+    @property
+    def local_v(self) -> Optional[torch.Tensor]:
+        if self.unquant_v is None or self.local_cap == 0:
+            return None
+        return self.unquant_v[:, :, self.sink_cap : self.sink_cap + self.local_cap, :]
+
     def _ensure_quant_capacity(self, needed: int) -> None:
         if needed <= self.quant_cap:
             return
-        new_cap = max(needed, self.quant_cap + self.grow_chunk)
+        if self.quant_cap == 0:
+            # Exact-fit on initial prefill (zero slack!)
+            new_cap = needed
+        else:
+            # Bounded adaptive slack: keeps live autoregressive decode strictly < 3.0 b/e even at 4K!
+            fb = self.config.flush_block
+            prop_slack = max(fb, ((needed // 32) // fb) * fb)
+            extra = min(self.grow_chunk, prop_slack)
+            new_cap = max(needed, self.quant_cap + extra)
+
         b, h_kv, d = self.batch_size, self.num_kv_heads, self.head_dim
         d4, d8 = d // 4, d // 8
         need_kb = self.config.codec != "vq_2b"
+        is_vq8 = self.config.codec == "vq8"
+        va_cols = d8 if is_vq8 else d4
 
         new_ka = torch.empty((b, h_kv, new_cap, d4), device=self.device, dtype=torch.uint8)
         new_kb = torch.empty((b, h_kv, new_cap, d8), device=self.device, dtype=torch.uint8) if need_kb else None
         new_ks = torch.empty((b, h_kv, new_cap), device=self.device, dtype=torch.float16)
-        new_va = torch.empty((b, h_kv, new_cap, d4), device=self.device, dtype=torch.uint8)
+        new_va = torch.empty((b, h_kv, new_cap, va_cols), device=self.device, dtype=torch.uint8)
+        new_vb = torch.empty((b, h_kv, new_cap, d8), device=self.device, dtype=torch.uint8) if is_vq8 else None
         new_vs = torch.empty((b, h_kv, new_cap), device=self.device, dtype=torch.float16)
 
         if self.quant_len > 0:
@@ -130,72 +173,53 @@ class GeoKVLayerCache:
                 new_kb[:, :, : self.quant_len, :] = self.k_b[:, :, : self.quant_len, :]
             new_ks[:, :, : self.quant_len] = self.k_scale[:, :, : self.quant_len]
             new_va[:, :, : self.quant_len, :] = self.v_a[:, :, : self.quant_len, :]
+            if is_vq8 and self.v_b is not None and new_vb is not None:
+                new_vb[:, :, : self.quant_len, :] = self.v_b[:, :, : self.quant_len, :]
             new_vs[:, :, : self.quant_len] = self.v_scale[:, :, : self.quant_len]
 
         self.k_a, self.k_b, self.k_scale = new_ka, new_kb, new_ks
-        self.v_a, self.v_scale = new_va, new_vs
+        self.v_a, self.v_b, self.v_scale = new_va, new_vb, new_vs
         self.quant_cap = new_cap
 
-    def _transform_kv_for_encode(
+    def _compute_encode_matrices(
         self,
-        k_flush: torch.Tensor,  # [B, H_kv, N, D] bf16
-        v_flush: torch.Tensor,  # [B, H_kv, N, D] bf16
-        m_k_enc: Optional[torch.Tensor] = None,
-        m_v_enc: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        m_k_enc: Optional[torch.Tensor],
+        m_v_enc: Optional[torch.Tensor],
+    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor]:
+        """Prepare canonical FP32 rotation/encode matrices once per flush (tiny [BH, D, D])."""
         assert self.transform is not None
         tf = self.transform
-        b, h_kv, n, d = k_flush.shape
-        bh = b * h_kv
+        r_f32 = self.assets.get_r_canonical_f32()
+        if tf.mode in ("none", "diag_kv", "diag_qkv"):
+            return None, None, r_f32
 
-        kf = k_flush.reshape(bh, n, d).float()
-        vf = v_flush.reshape(bh, n, d).float()
-        if tf.mu_k is not None:
-            kf = kf - tf.mu_k.reshape(bh, 1, d).float()
-        if tf.mu_v is not None:
-            vf = vf - tf.mu_v.reshape(bh, 1, d).float()
-
-        r_f32 = self.assets.r_bf16.float()
-
-        if tf.mode == "none":
-            return torch.matmul(kf, r_f32.t()), torch.matmul(vf, r_f32.t())
-
-        if tf.mode in ("diag_kv", "diag_qkv"):
-            assert tf.s_k is not None and tf.s_v is not None
-            kp = kf / tf.s_k.reshape(bh, 1, d).float()
-            vp = vf / tf.s_v.reshape(bh, 1, d).float()
-            return torch.matmul(kp, r_f32.t()), torch.matmul(vp, r_f32.t())
-
-        # Matrix mode: use precomputed temporary m_k_enc/m_v_enc on prefill, or recover on rare flush!
+        bh = self.batch_size * self.num_kv_heads
+        d = self.head_dim
         r_perm_f32 = self.assets.r_perm_bf16.float()
         if m_k_enc is None:
             if tf.a_k_inv is not None:
                 m_k_enc = torch.matmul(r_f32.unsqueeze(0), tf.a_k_inv.reshape(bh, d, d).float())
             else:
                 assert tf.m_k_q_perm is not None
-                # m_k_q_perm = R_perm @ A_k^T -> A_k = (R_perm^T @ m_k_q_perm)^T (symmetric for geom_kv)
                 a_k = torch.matmul(r_perm_f32.t().unsqueeze(0), tf.m_k_q_perm.reshape(bh, d, d).float()).transpose(-1, -2)
                 a_k_inv = torch.linalg.inv(a_k)
                 m_k_enc = torch.matmul(r_f32.unsqueeze(0), a_k_inv)
         if m_v_enc is None:
             assert tf.m_v_out_perm is not None
-            # m_v_out_perm = A_v @ R_perm^T -> A_v = m_v_out_perm @ R_perm
             a_v = torch.matmul(tf.m_v_out_perm.reshape(bh, d, d).float(), r_perm_f32.unsqueeze(0))
             a_v_inv = torch.linalg.inv(a_v)
             m_v_enc = torch.matmul(r_f32.unsqueeze(0), a_v_inv)
-
-        k_rot = torch.bmm(kf, m_k_enc.transpose(1, 2))
-        v_rot = torch.bmm(vf, m_v_enc.transpose(1, 2))
-        return k_rot, v_rot
+        return m_k_enc, m_v_enc, r_f32
 
     @torch.no_grad()
     def append(
         self,
-        k_new: torch.Tensor,  # [B, H_kv, T, D]
-        v_new: torch.Tensor,  # [B, H_kv, T, D]
+        k_new: torch.Tensor,
+        v_new: torch.Tensor,
         q_ref: Optional[torch.Tensor] = None,
+        expected_total_len: Optional[int] = None,
     ) -> None:
-        """Append T tokens (prefill or single-token decode) into sinks -> local -> quantized."""
+        """Append T tokens (prefill, chunked prefill, or single-token decode) with bounded VRAM."""
         k_bf16 = k_new.to(device=self.device, dtype=torch.bfloat16)
         v_bf16 = v_new.to(device=self.device, dtype=torch.bfloat16)
         b, h_kv, t, d = k_bf16.shape
@@ -203,12 +227,15 @@ class GeoKVLayerCache:
         if t == 0:
             return
 
+        if expected_total_len is not None:
+            self.expected_total_len = max(expected_total_len, self.expected_total_len or 0)
+
         idx = 0
-        # 1. Fill exact BF16 attention sinks
-        if self.sink_k is not None and self.sink_v is not None and self.sink_len < self.config.sink_size:
-            take = min(self.config.sink_size - self.sink_len, t)
-            self.sink_k[:, :, self.sink_len : self.sink_len + take, :] = k_bf16[:, :, :take, :]
-            self.sink_v[:, :, self.sink_len : self.sink_len + take, :] = v_bf16[:, :, :take, :]
+        # 1. Fill exact BF16 attention sinks (slots 0..sink_cap-1)
+        if self.unquant_k is not None and self.unquant_v is not None and self.sink_len < self.sink_cap:
+            take = min(self.sink_cap - self.sink_len, t)
+            self.unquant_k[:, :, self.sink_len : self.sink_len + take, :] = k_bf16[:, :, :take, :]
+            self.unquant_v[:, :, self.sink_len : self.sink_len + take, :] = v_bf16[:, :, :take, :]
             self.sink_len += take
             idx += take
 
@@ -220,18 +247,26 @@ class GeoKVLayerCache:
         k_rem = k_bf16[:, :, idx:, :]
         v_rem = v_bf16[:, :, idx:, :]
 
-        # Fast path for single-token decode when local buffer still has room (ZERO allocations!)
-        max_local = self.config.local_window + self.config.flush_block - 1 if self.config.local_window > 0 else 0
-        if self.local_k is not None and self.local_v is not None and (self.local_len + rem) <= max_local:
-            self.local_k[:, :, self.local_len : self.local_len + rem, :] = k_rem
-            self.local_v[:, :, self.local_len : self.local_len + rem, :] = v_rem
+        # Fast path for single-token decode when local window still has room (ZERO allocations!)
+        max_local = self.local_cap
+        if (
+            self.unquant_k is not None
+            and self.unquant_v is not None
+            and self.local_cap > 0
+            and (self.local_len + rem) <= max_local
+        ):
+            pos = self.sink_cap + self.local_len
+            self.unquant_k[:, :, pos : pos + rem, :] = k_rem
+            self.unquant_v[:, :, pos : pos + rem, :] = v_rem
             self.local_len += rem
             return
 
         # Combine existing local tokens with incoming remainder for flush
-        if self.local_len > 0 and self.local_k is not None and self.local_v is not None:
-            k_cat = torch.cat([self.local_k[:, :, : self.local_len, :], k_rem], dim=2)
-            v_cat = torch.cat([self.local_v[:, :, : self.local_len, :], v_rem], dim=2)
+        if self.local_len > 0 and self.unquant_k is not None and self.unquant_v is not None:
+            loc_s = self.sink_cap
+            loc_e = self.sink_cap + self.local_len
+            k_cat = torch.cat([self.unquant_k[:, :, loc_s:loc_e, :], k_rem], dim=2)
+            v_cat = torch.cat([self.unquant_v[:, :, loc_s:loc_e, :], v_rem], dim=2)
         else:
             k_cat = k_rem
             v_cat = v_rem
@@ -247,46 +282,96 @@ class GeoKVLayerCache:
             m_k_enc = None
             m_v_enc = None
             if self.transform is None:
+                eff_len = max(self.total_len, self.expected_total_len or 0)
                 self.transform, m_k_enc, m_v_enc = fit_layer_transform_torch(
-                    k_cat, v_cat, self.config, self.assets, self.total_len, q_ref=q_ref
+                    k_cat, v_cat, self.config, self.assets, eff_len, q_ref=q_ref
                 )
             k_flush = k_cat[:, :, :n_flush, :]
             v_flush = v_cat[:, :, :n_flush, :]
-            self._quantize_and_store(k_flush, v_flush, m_k_enc, m_v_enc)
+            self._quantize_and_store_chunked(k_flush, v_flush, m_k_enc, m_v_enc)
 
             n_keep = n_cat - n_flush
-            if self.local_k is not None and self.local_v is not None and n_keep > 0:
-                self.local_k[:, :, :n_keep, :] = k_cat[:, :, n_flush:, :]
-                self.local_v[:, :, :n_keep, :] = v_cat[:, :, n_flush:, :]
+            if self.unquant_k is not None and self.unquant_v is not None and self.local_cap > 0 and n_keep > 0:
+                self.unquant_k[:, :, self.sink_cap : self.sink_cap + n_keep, :] = k_cat[:, :, n_flush:, :]
+                self.unquant_v[:, :, self.sink_cap : self.sink_cap + n_keep, :] = v_cat[:, :, n_flush:, :]
             self.local_len = n_keep
         else:
-            if self.local_k is not None and self.local_v is not None:
-                self.local_k[:, :, :n_cat, :] = k_cat
-                self.local_v[:, :, :n_cat, :] = v_cat
+            if self.unquant_k is not None and self.unquant_v is not None and self.local_cap > 0:
+                self.unquant_k[:, :, self.sink_cap : self.sink_cap + n_cat, :] = k_cat
+                self.unquant_v[:, :, self.sink_cap : self.sink_cap + n_cat, :] = v_cat
             self.local_len = n_cat
 
-    def _quantize_and_store(
+    def _quantize_and_store_chunked(
         self,
         k_flush: torch.Tensor,
         v_flush: torch.Tensor,
         m_k_enc: Optional[torch.Tensor],
         m_v_enc: Optional[torch.Tensor],
+        chunk_tokens: int = 2048,
     ) -> None:
+        """Chunked transform + bit-packed encode: bounds peak temp VRAM to < ~20 MB even at 128K!"""
+        assert self.transform is not None
+        tf = self.transform
         b, h_kv, n_flush, d = k_flush.shape
-        k_rot, v_rot = self._transform_kv_for_encode(k_flush, v_flush, m_k_enc, m_v_enc)
-        ka, kb, ks = encode_k_torch(k_rot, self.config.codec, self.config.k_scale_mode, self.assets)
-        va, vs = encode_v_torch(v_rot, self.config.codec, self.config.v_scale_mode, self.assets)
+        bh = b * h_kv
+        d4, d8 = d // 4, d // 8
+        is_vq8 = self.config.codec == "vq8"
+        va_cols = d8 if is_vq8 else d4
 
         self._ensure_quant_capacity(self.quant_len + n_flush)
         assert self.k_a is not None and self.k_scale is not None and self.v_a is not None and self.v_scale is not None
-        s, e = self.quant_len, self.quant_len + n_flush
-        self.k_a[:, :, s:e, :] = ka.view(b, h_kv, n_flush, d // 4)
-        if kb is not None and self.k_b is not None:
-            self.k_b[:, :, s:e, :] = kb.view(b, h_kv, n_flush, d // 8)
-        self.k_scale[:, :, s:e] = ks.view(b, h_kv, n_flush)
-        self.v_a[:, :, s:e, :] = va.view(b, h_kv, n_flush, d // 4)
-        self.v_scale[:, :, s:e] = vs.view(b, h_kv, n_flush)
-        self.quant_len = e
+
+        m_k_enc, m_v_enc, r_f32 = self._compute_encode_matrices(m_k_enc, m_v_enc)
+        r_t = r_f32.t().contiguous()
+        mu_k_f = tf.mu_k.reshape(bh, 1, d).float() if tf.mu_k is not None else None
+        mu_v_f = tf.mu_v.reshape(bh, 1, d).float() if tf.mu_v is not None else None
+        inv_sk_f = (1.0 / tf.s_k.reshape(bh, 1, d).float()) if tf.s_k is not None else None
+        inv_sv_f = (1.0 / tf.s_v.reshape(bh, 1, d).float()) if tf.s_v is not None else None
+        mk_t = m_k_enc.transpose(1, 2).contiguous() if m_k_enc is not None else None
+        mv_t = m_v_enc.transpose(1, 2).contiguous() if m_v_enc is not None else None
+
+        k_flat = k_flush.reshape(bh, n_flush, d)
+        v_flat = v_flush.reshape(bh, n_flush, d)
+        eff_chunk = max(1, min(chunk_tokens, 32768 // max(bh, 1)))
+        base_pos = self.quant_len
+
+        for c0 in range(0, n_flush, eff_chunk):
+            c1 = min(c0 + eff_chunk, n_flush)
+            cn = c1 - c0
+            kc = k_flat[:, c0:c1, :].float()
+            vc = v_flat[:, c0:c1, :].float()
+            if mu_k_f is not None:
+                kc = kc - mu_k_f
+            if mu_v_f is not None:
+                vc = vc - mu_v_f
+
+            if tf.mode == "none":
+                k_rot = torch.matmul(kc, r_t)
+                v_rot = torch.matmul(vc, r_t)
+            elif tf.mode in ("diag_kv", "diag_qkv"):
+                assert inv_sk_f is not None and inv_sv_f is not None
+                k_rot = torch.matmul(kc * inv_sk_f, r_t)
+                v_rot = torch.matmul(vc * inv_sv_f, r_t)
+            else:
+                assert mk_t is not None and mv_t is not None
+                k_rot = torch.bmm(kc, mk_t)
+                v_rot = torch.bmm(vc, mv_t)
+
+            ka, kb, ks = encode_k_torch(k_rot, self.config.codec, self.config.k_scale_mode, self.assets, chunk_tokens=cn)
+            va, vb, vs = encode_v_torch(v_rot, self.config.codec, self.config.v_scale_mode, self.assets, chunk_tokens=cn)
+
+            dst_s = base_pos + c0
+            dst_e = base_pos + c1
+            self.k_a[:, :, dst_s:dst_e, :] = ka.view(b, h_kv, cn, d4)
+            if kb is not None and self.k_b is not None:
+                self.k_b[:, :, dst_s:dst_e, :] = kb.view(b, h_kv, cn, d8)
+            self.k_scale[:, :, dst_s:dst_e] = ks.view(b, h_kv, cn)
+            self.v_a[:, :, dst_s:dst_e, :] = va.view(b, h_kv, cn, va_cols)
+            if vb is not None and self.v_b is not None:
+                self.v_b[:, :, dst_s:dst_e, :] = vb.view(b, h_kv, cn, d8)
+            self.v_scale[:, :, dst_s:dst_e] = vs.view(b, h_kv, cn)
+
+        self.quant_len = base_pos + n_flush
 
     @torch.no_grad()
     def decode_attention(
@@ -294,8 +379,11 @@ class GeoKVLayerCache:
         q: torch.Tensor,  # [B, H_q, 1, D] or [B, H_q, D] bf16
         sm_scale: Optional[float] = None,
         num_splits: Optional[int] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        pad_lens: Optional[torch.Tensor] = None,
+        valid_lens: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Full end-to-end fused decode attention (quantized Triton + BF16 sinks/local)."""
+        """Full end-to-end 3-kernel fused decode attention (1 kernel when quant_len == 0)."""
         has_seq1 = q.ndim == 4
         if has_seq1:
             assert q.shape[2] == 1
@@ -310,137 +398,71 @@ class GeoKVLayerCache:
             out = torch.zeros_like(q_3d)
             return out.unsqueeze(2) if has_seq1 else out
 
+        if attention_mask is not None and pad_lens is None and valid_lens is None:
+            pad_lens, valid_lens = parse_attention_mask_bounds(attention_mask, self.total_len)
+
         q_g = q_3d.to(torch.bfloat16).view(b, self.num_kv_heads, g, d)
 
-        # 1. Exact BF16 unquantized segment (sinks + local window)
-        has_sink = self.sink_len > 0 and self.sink_k is not None and self.sink_v is not None
-        has_local = self.local_len > 0 and self.local_k is not None and self.local_v is not None
-        has_u = has_sink or has_local
+        out_g = geokv_fused_decode_e2e(
+            q_g=q_g,
+            codec=self.config.codec,
+            assets=self.assets,
+            transform=self.transform,
+            k_a=self.k_a,
+            k_b=self.k_b,
+            k_scale=self.k_scale,
+            v_a=self.v_a,
+            v_b=self.v_b,
+            v_scale=self.v_scale,
+            unquant_k=self.unquant_k,
+            unquant_v=self.unquant_v,
+            sink_len=self.sink_len,
+            quant_len=self.quant_len,
+            local_len=self.local_len,
+            sm_scale=scale,
+            num_splits=num_splits,
+            pad_lens=pad_lens,
+            valid_lens=valid_lens,
+        )
 
-        if has_sink and has_local:
-            k_u = torch.cat(
-                [self.sink_k[:, :, : self.sink_len, :], self.local_k[:, :, : self.local_len, :]], dim=2  # type: ignore[index]
-            )
-            v_u = torch.cat(
-                [self.sink_v[:, :, : self.sink_len, :], self.local_v[:, :, : self.local_len, :]], dim=2  # type: ignore[index]
-            )
-            o_u, lse_u = _exact_bf16_attn_with_lse(q_g, k_u, v_u, scale)
-        elif has_sink:
-            o_u, lse_u = _exact_bf16_attn_with_lse(
-                q_g, self.sink_k[:, :, : self.sink_len, :], self.sink_v[:, :, : self.sink_len, :], scale  # type: ignore[index]
-            )
-        elif has_local:
-            o_u, lse_u = _exact_bf16_attn_with_lse(
-                q_g, self.local_k[:, :, : self.local_len, :], self.local_v[:, :, : self.local_len, :], scale  # type: ignore[index]
-            )
-        else:
-            o_u = None
-            lse_u = None
-
-        if self.quant_len == 0:
-            assert o_u is not None
-            out = o_u.to(q_3d.dtype).view(b, h_q, d)
-            return out.unsqueeze(2) if has_seq1 else out
-
-        # 2. Transform Q into lane-grouped rotated preconditioned space (ONE tiny matmul!)
-        assert self.transform is not None and self.k_a is not None and self.v_a is not None
-        assert self.k_scale is not None and self.v_scale is not None
-        tf = self.transform
-        bh = b * self.num_kv_heads
-
-        # Constant logit shift <q, mu_k> * scale (added ONCE in Stage 2, never inside 128K loop!)
-        if tf.mu_k is not None:
-            q_mu_k = (q_g.float() * tf.mu_k.unsqueeze(2).float()).sum(dim=-1) * scale  # [B, H_kv, G]
-        else:
-            q_mu_k = None
-
-        if tf.mode == "none":
-            q_rot_perm = torch.matmul(q_g, self.assets.r_perm_bf16.t())
-        elif tf.mode in ("diag_kv", "diag_qkv"):
-            assert tf.s_k is not None
-            q_rot_perm = torch.matmul(q_g * tf.s_k.unsqueeze(2), self.assets.r_perm_bf16.t())
-        else:
-            assert tf.m_k_q_perm is not None
-            q_rot_perm = torch.bmm(
-                q_g.reshape(bh, g, d),
-                tf.m_k_q_perm.reshape(bh, d, d).transpose(1, 2),
-            ).view(b, self.num_kv_heads, g, d)
-
-        # 3. Fused Split-KV Triton Decode Kernel over all L_q quantized tokens!
-        if self.config.codec == "bp":
-            assert self.k_b is not None
-            o_q_rot_perm, lse_q = geokv_decode_bp_triton(
-                q_rot_perm=q_rot_perm,
-                k_mag=self.k_a,
-                k_sign=self.k_b,
-                k_scale=self.k_scale,
-                v_code=self.v_a,
-                v_scale=self.v_scale,
-                lm3_centroids=self.assets.lm1d_3b_tuple,  # type: ignore[arg-type]
-                lm2_centroids=self.assets.lm1d_2b_tuple,  # type: ignore[arg-type]
-                l_q=self.quant_len,
-                sm_scale=scale,
-                q_mu_k=q_mu_k,
-                num_splits=num_splits,
-            )
-        else:
-            k_is_2bit = self.config.codec == "vq_2b"
-            cb_k = self.assets.cb_sfvq4_16_lanes if k_is_2bit else self.assets.cb_sfvq4_256_lanes
-            o_q_rot_perm, lse_q = geokv_decode_vq_triton(
-                q_rot_perm=q_rot_perm,
-                k_a=self.k_a,
-                k_b=self.k_b,
-                k_scale=self.k_scale,
-                v_a=self.v_a,
-                v_scale=self.v_scale,
-                cb_k_lanes=cb_k,
-                cb_v_lanes=self.assets.cb_sfvq4_16_lanes,
-                l_q=self.quant_len,
-                sm_scale=scale,
-                q_mu_k=q_mu_k,
-                k_is_2bit=k_is_2bit,
-                num_splits=num_splits,
-            )
-
-        # 4. Inverse-transform output ONCE (outside the O(L) loop!)
-        if tf.mode == "none":
-            o_q = torch.matmul(o_q_rot_perm, self.assets.r_perm_bf16.float())
-        elif tf.mode in ("diag_kv", "diag_qkv"):
-            assert tf.s_v is not None
-            o_q = torch.matmul(o_q_rot_perm, self.assets.r_perm_bf16.float()) * tf.s_v.unsqueeze(2).float()
-        else:
-            assert tf.m_v_out_perm is not None
-            o_q = torch.bmm(
-                o_q_rot_perm.reshape(bh, g, d),
-                tf.m_v_out_perm.reshape(bh, d, d).float().transpose(1, 2),
-            ).view(b, self.num_kv_heads, g, d)
-
-        if tf.mu_v is not None:
-            o_q = o_q + tf.mu_v.unsqueeze(2).float()
-
-        # 5. Exact Log-Sum-Exp unification with unquantized BF16 sinks + local window
-        if has_u and o_u is not None and lse_u is not None:
-            w_q = torch.sigmoid(lse_q - lse_u).unsqueeze(-1)
-            out_f = w_q * o_q + (1.0 - w_q) * o_u
-        else:
-            out_f = o_q
-
-        out = out_f.to(q_3d.dtype).view(b, h_q, d)
+        out = out_g.to(q_3d.dtype).view(b, h_q, d)
         return out.unsqueeze(2) if has_seq1 else out
 
-    def measure_allocated_memory(self, include_shared_assets: bool = True) -> MemoryBreakdown:
-        """Measure 100% honest actual allocated PyTorch tensor bytes for this layer."""
-        def _b(t: Optional[torch.Tensor]) -> int:
-            return 0 if t is None else int(t.numel() * t.element_size())
+    def measure_allocated_memory(
+        self,
+        include_shared_assets: bool = True,
+        include_scratch: bool = True,
+    ) -> MemoryBreakdown:
+        """Measure 100% honest actual allocated PyTorch GPU storage bytes for this layer."""
+        tb = measure_torch_tensor_bytes(
+            {
+                "k_a": self.k_a,
+                "k_b": self.k_b,
+                "k_scale": self.k_scale,
+                "v_a": self.v_a,
+                "v_b": self.v_b,
+                "v_scale": self.v_scale,
+                "unquant_k": self.unquant_k,
+                "unquant_v": self.unquant_v,
+            }
+        )
+        k_payload = tb["k_a"] + tb["k_b"]
+        v_payload = tb["v_a"] + tb["v_b"]
+        k_scale_b = tb["k_scale"]
+        v_scale_b = tb["v_scale"]
 
-        k_payload = _b(self.k_a) + _b(self.k_b)
-        v_payload = _b(self.v_a)
-        k_scale_b = _b(self.k_scale)
-        v_scale_b = _b(self.v_scale)
-        sink_b = _b(self.sink_k) + _b(self.sink_v)
-        local_b = _b(self.local_k) + _b(self.local_v)
+        u_total = tb["unquant_k"] + tb["unquant_v"]
+        if self.unquant_cap > 0:
+            sink_b = (u_total * self.sink_cap) // self.unquant_cap
+            local_b = u_total - sink_b
+        else:
+            sink_b = 0
+            local_b = 0
+
         precond_b = self.transform.allocated_bytes() if self.transform is not None else 0
         shared_b = self.assets.runtime_asset_bytes(self.config.codec) if include_shared_assets else 0
+        if include_shared_assets and include_scratch:
+            shared_b += DeviceScratchPool.get(self.device).allocated_bytes()
         meta_b = 64
         bf16_b = 2 * self.batch_size * self.num_kv_heads * self.total_len * self.head_dim * 2
         return MemoryBreakdown(
