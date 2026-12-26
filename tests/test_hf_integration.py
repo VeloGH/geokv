@@ -132,3 +132,42 @@ def test_hf_batched_left_padded_generate_and_strict_sub_3bit_memory(qwen_model_a
         mb = cache4k.measure_allocated_memory()
     assert mb.true_bits_per_elem < 3.0, f"Real HF 4K+32 streaming rate {mb.true_bits_per_elem:.4f} >= 3.0"
     assert mb.compression_ratio_vs_bf16 > 5.3
+
+
+def test_hf_prefilled_cache_generate_continuation_no_double_prefill(qwen_model_and_tok) -> None:
+    """Regression test for transformers 5.24+ (`not all(cache.is_linear)`):
+    continuing `model.generate(inp, attention_mask=..., past_key_values=cache)` after manual
+    chunked prefill must NEVER re-prefill the full prompt a second time.
+    """
+    from geokv.hf_baselines import BaselineConfig, BaselineHFCache, baseline_patched
+
+    model, tok = qwen_model_and_tok
+    device = next(model.parameters()).device
+    num_layers = model.config.num_hidden_layers
+    inp = torch.randint(100, 5000, (1, 128), device=device, dtype=torch.long)
+    attn_m = torch.ones_like(inp)
+
+    with geokv_patched(model), torch.no_grad():
+        c = GeoKVHFCache(GeoKVConfig(codec="bm", precond_mode="none"), num_layers=num_layers)
+        assert not all(c.is_linear), "is_linear must be non-empty [False, ...] so transformers 5.24+ slices cached inputs"
+        assert not c.is_croppable
+        assert c.batch_size == -1
+        _ = model(inp[:, :-1], past_key_values=c, use_cache=True)
+        assert c.batch_size == 1
+        assert c.get_seq_length() == 127
+        _ = model.generate(
+            inp, attention_mask=attn_m, max_new_tokens=6, min_new_tokens=6,
+            do_sample=False, past_key_values=c, pad_token_id=tok.eos_token_id,
+        )
+        # Must be 128 + 5 (or 128 + 6), NEVER 127 + 128 + 5 = 260!
+        assert 132 <= c.get_seq_length() <= 135, f"Double-prefill bug detected! seq_len={c.get_seq_length()}"
+
+    with baseline_patched(model), torch.no_grad():
+        bc = BaselineHFCache(BaselineConfig(method="kivi_4bit", group_size=64, residual_len=128), num_layers=num_layers)
+        assert not all(bc.is_linear)
+        _ = model(inp[:, :-1], past_key_values=bc, use_cache=True)
+        _ = model.generate(
+            inp, attention_mask=attn_m, max_new_tokens=6, min_new_tokens=6,
+            do_sample=False, past_key_values=bc, pad_token_id=tok.eos_token_id,
+        )
+        assert 132 <= bc.get_seq_length() <= 135, f"Baseline double-prefill bug! seq_len={bc.get_seq_length()}"

@@ -237,6 +237,27 @@ class GeoKVHFCache(Cache):
         return False
 
     @property
+    def is_croppable(self) -> bool:
+        return False
+
+    @property
+    def batch_size(self) -> int:
+        if not self.layer_caches:
+            return -1
+        return next(iter(self.layer_caches.values())).batch_size
+
+    @property
+    def is_linear(self) -> List[bool]:
+        """Required by transformers 5.24+ (`not all(cache.is_linear)` must be True when `layers == []`)."""
+        n = len(self) if len(self) > 0 else 1
+        return [False] * n
+
+    @property
+    def is_dummy(self) -> List[bool]:
+        n = len(self) if len(self) > 0 else 1
+        return [False] * n
+
+    @property
     def is_sliding(self) -> List[bool]:
         n = len(self) if len(self) > 0 else 1
         return [False] * n
