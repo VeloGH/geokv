@@ -1,0 +1,1035 @@
+{
+  "gpu": {
+    "name": "NVIDIA GeForce RTX 3060",
+    "sm_count": 28,
+    "total_vram_gb": 12.0,
+    "compute_capability": "8.6",
+    "torch_version": "2.11.0+cu128"
+  },
+  "records": [
+    {
+      "model_shape": "Qwen2.5-7B",
+      "B": 1,
+      "H_q": 28,
+      "H_kv": 4,
+      "G": 7,
+      "D": 128,
+      "L": 8192,
+      "bf16_sdpa": {
+        "best_backend": "cudnn_gqa_us",
+        "best_us": 68.61,
+        "bf16_kv_bytes": 16777216,
+        "bf16_effective_bw_gbs": 244.53,
+        "details": {
+          "cudnn_gqa_us": 68.61,
+          "flash_gqa_err": "No available kernel. Aborting execution.",
+          "efficient_gqa_err": "No available kernel. Aborting execution.",
+          "auto_gqa_us": 3092.48,
+          "cudnn_exp_us": 351.23,
+          "efficient_exp_us": 456.7
+        }
+      },
+      "geokv": {
+        "GeoKV-BM": {
+          "latency_us": 182.27,
+          "cgraph_us": 59.39,
+          "speedup_vs_bf16_sdpa": 0.376,
+          "cgraph_speedup_vs_bf16_sdpa": 1.155,
+          "true_bits_per_elem": 2.9354,
+          "compression_vs_bf16": 5.451,
+          "total_kv_bytes": 3077992,
+          "effective_bw_gbs": 16.89
+        },
+        "GeoKV-BP": {
+          "latency_us": 175.1,
+          "cgraph_us": 136.19,
+          "speedup_vs_bf16_sdpa": 0.392,
+          "cgraph_speedup_vs_bf16_sdpa": 0.504,
+          "true_bits_per_elem": 2.9354,
+          "compression_vs_bf16": 5.451,
+          "total_kv_bytes": 3078008,
+          "effective_bw_gbs": 17.58
+        },
+        "GeoKV-VQ": {
+          "latency_us": 243.65,
+          "cgraph_us": 48.13,
+          "speedup_vs_bf16_sdpa": 0.282,
+          "cgraph_speedup_vs_bf16_sdpa": 1.426,
+          "true_bits_per_elem": 2.9445,
+          "compression_vs_bf16": 5.434,
+          "total_kv_bytes": 3087520,
+          "effective_bw_gbs": 12.67
+        },
+        "GeoKV-VQ2B": {
+          "latency_us": 189.44,
+          "cgraph_us": 44.03,
+          "speedup_vs_bf16_sdpa": 0.362,
+          "cgraph_speedup_vs_bf16_sdpa": 1.558,
+          "true_bits_per_elem": 2.4406,
+          "compression_vs_bf16": 6.556,
+          "total_kv_bytes": 2559136,
+          "effective_bw_gbs": 13.51
+        }
+      }
+    },
+    {
+      "model_shape": "Qwen2.5-7B",
+      "B": 1,
+      "H_q": 28,
+      "H_kv": 4,
+      "G": 7,
+      "D": 128,
+      "L": 32768,
+      "bf16_sdpa": {
+        "best_backend": "cudnn_gqa_us",
+        "best_us": 236.54,
+        "bf16_kv_bytes": 67108864,
+        "bf16_effective_bw_gbs": 283.71,
+        "details": {
+          "cudnn_gqa_us": 236.54,
+          "flash_gqa_err": "No available kernel. Aborting execution.",
+          "efficient_gqa_err": "No available kernel. Aborting execution.",
+          "auto_gqa_us": 12515.33,
+          "cudnn_exp_us": 1383.42,
+          "efficient_exp_us": 1814.53
+        }
+      },
+      "geokv": {
+        "GeoKV-BM": {
+          "latency_us": 190.46,
+          "cgraph_us": 92.16,
+          "speedup_vs_bf16_sdpa": 1.242,
+          "cgraph_speedup_vs_bf16_sdpa": 2.567,
+          "true_bits_per_elem": 2.7508,
+          "compression_vs_bf16": 5.816,
+          "total_kv_bytes": 11537800,
+          "effective_bw_gbs": 60.58
+        },
+        "GeoKV-BP": {
+          "latency_us": 518.14,
+          "cgraph_us": 521.22,
+          "speedup_vs_bf16_sdpa": 0.457,
+          "cgraph_speedup_vs_bf16_sdpa": 0.454,
+          "true_bits_per_elem": 2.7508,
+          "compression_vs_bf16": 5.816,
+          "total_kv_bytes": 11537816,
+          "effective_bw_gbs": 22.27
+        },
+        "GeoKV-VQ": {
+          "latency_us": 203.78,
+          "cgraph_us": 133.12,
+          "speedup_vs_bf16_sdpa": 1.161,
+          "cgraph_speedup_vs_bf16_sdpa": 1.777,
+          "true_bits_per_elem": 2.7531,
+          "compression_vs_bf16": 5.812,
+          "total_kv_bytes": 11547328,
+          "effective_bw_gbs": 56.67
+        },
+        "GeoKV-VQ2B": {
+          "latency_us": 241.66,
+          "cgraph_us": 239.62,
+          "speedup_vs_bf16_sdpa": 0.979,
+          "cgraph_speedup_vs_bf16_sdpa": 0.987,
+          "true_bits_per_elem": 2.2521,
+          "compression_vs_bf16": 7.104,
+          "total_kv_bytes": 9446080,
+          "effective_bw_gbs": 39.09
+        }
+      }
+    },
+    {
+      "model_shape": "Qwen2.5-7B",
+      "B": 1,
+      "H_q": 28,
+      "H_kv": 4,
+      "G": 7,
+      "D": 128,
+      "L": 65536,
+      "bf16_sdpa": {
+        "best_backend": "cudnn_gqa_us",
+        "best_us": 711.68,
+        "bf16_kv_bytes": 134217728,
+        "bf16_effective_bw_gbs": 188.59,
+        "details": {
+          "cudnn_gqa_us": 711.68,
+          "flash_gqa_err": "No available kernel. Aborting execution.",
+          "efficient_gqa_err": "No available kernel. Aborting execution.",
+          "auto_gqa_us": 25104.38,
+          "cudnn_exp_us": 2762.75,
+          "efficient_exp_us": 3644.42
+        }
+      },
+      "geokv": {
+        "GeoKV-BM": {
+          "latency_us": 248.83,
+          "cgraph_us": 159.74,
+          "speedup_vs_bf16_sdpa": 2.86,
+          "cgraph_speedup_vs_bf16_sdpa": 4.455,
+          "true_bits_per_elem": 2.6879,
+          "compression_vs_bf16": 5.953,
+          "total_kv_bytes": 22547848,
+          "effective_bw_gbs": 90.61
+        },
+        "GeoKV-BP": {
+          "latency_us": 211.97,
+          "cgraph_us": 208.9,
+          "speedup_vs_bf16_sdpa": 3.357,
+          "cgraph_speedup_vs_bf16_sdpa": 3.407,
+          "true_bits_per_elem": 2.6879,
+          "compression_vs_bf16": 5.953,
+          "total_kv_bytes": 22547864,
+          "effective_bw_gbs": 106.37
+        },
+        "GeoKV-VQ": {
+          "latency_us": 227.33,
+          "cgraph_us": 225.28,
+          "speedup_vs_bf16_sdpa": 3.131,
+          "cgraph_speedup_vs_bf16_sdpa": 3.159,
+          "true_bits_per_elem": 2.689,
+          "compression_vs_bf16": 5.95,
+          "total_kv_bytes": 22557376,
+          "effective_bw_gbs": 99.23
+        },
+        "GeoKV-VQ2B": {
+          "latency_us": 250.88,
+          "cgraph_us": 248.83,
+          "speedup_vs_bf16_sdpa": 2.837,
+          "cgraph_speedup_vs_bf16_sdpa": 2.86,
+          "true_bits_per_elem": 2.1886,
+          "compression_vs_bf16": 7.311,
+          "total_kv_bytes": 18358976,
+          "effective_bw_gbs": 73.18
+        }
+      }
+    },
+    {
+      "model_shape": "Qwen2.5-7B",
+      "B": 1,
+      "H_q": 28,
+      "H_kv": 4,
+      "G": 7,
+      "D": 128,
+      "L": 131072,
+      "bf16_sdpa": {
+        "best_backend": "cudnn_gqa_us",
+        "best_us": 910.34,
+        "bf16_kv_bytes": 268435456,
+        "bf16_effective_bw_gbs": 294.87,
+        "details": {
+          "cudnn_gqa_us": 910.34,
+          "flash_gqa_err": "No available kernel. Aborting execution.",
+          "efficient_gqa_err": "No available kernel. Aborting execution.",
+          "auto_gqa_us": 50156.54
+        }
+      },
+      "geokv": {
+        "GeoKV-BM": {
+          "latency_us": 302.08,
+          "cgraph_us": 301.06,
+          "speedup_vs_bf16_sdpa": 3.014,
+          "cgraph_speedup_vs_bf16_sdpa": 3.024,
+          "true_bits_per_elem": 2.6565,
+          "compression_vs_bf16": 6.023,
+          "total_kv_bytes": 44567944,
+          "effective_bw_gbs": 147.54
+        },
+        "GeoKV-BP": {
+          "latency_us": 389.12,
+          "cgraph_us": 387.07,
+          "speedup_vs_bf16_sdpa": 2.339,
+          "cgraph_speedup_vs_bf16_sdpa": 2.352,
+          "true_bits_per_elem": 2.6565,
+          "compression_vs_bf16": 6.023,
+          "total_kv_bytes": 44567960,
+          "effective_bw_gbs": 114.54
+        },
+        "GeoKV-VQ": {
+          "latency_us": 435.2,
+          "cgraph_us": 433.15,
+          "speedup_vs_bf16_sdpa": 2.092,
+          "cgraph_speedup_vs_bf16_sdpa": 2.102,
+          "true_bits_per_elem": 2.657,
+          "compression_vs_bf16": 6.022,
+          "total_kv_bytes": 44577472,
+          "effective_bw_gbs": 102.43
+        },
+        "GeoKV-VQ2B": {
+          "latency_us": 467.97,
+          "cgraph_us": 465.92,
+          "speedup_vs_bf16_sdpa": 1.945,
+          "cgraph_speedup_vs_bf16_sdpa": 1.954,
+          "true_bits_per_elem": 2.1568,
+          "compression_vs_bf16": 7.418,
+          "total_kv_bytes": 36184768,
+          "effective_bw_gbs": 77.32
+        }
+      }
+    },
+    {
+      "model_shape": "Llama-3.1-8B",
+      "B": 1,
+      "H_q": 32,
+      "H_kv": 8,
+      "G": 4,
+      "D": 128,
+      "L": 8192,
+      "bf16_sdpa": {
+        "best_backend": "cudnn_gqa_us",
+        "best_us": 123.9,
+        "bf16_kv_bytes": 33554432,
+        "bf16_effective_bw_gbs": 270.82,
+        "details": {
+          "cudnn_gqa_us": 123.9,
+          "flash_gqa_err": "No available kernel. Aborting execution.",
+          "efficient_gqa_err": "No available kernel. Aborting execution.",
+          "auto_gqa_us": 3660.8,
+          "cudnn_exp_us": 456.7,
+          "efficient_exp_us": 897.02
+        }
+      },
+      "geokv": {
+        "GeoKV-BM": {
+          "latency_us": 245.76,
+          "cgraph_us": 55.3,
+          "speedup_vs_bf16_sdpa": 0.504,
+          "cgraph_speedup_vs_bf16_sdpa": 2.241,
+          "true_bits_per_elem": 2.9197,
+          "compression_vs_bf16": 5.48,
+          "total_kv_bytes": 6123144,
+          "effective_bw_gbs": 24.92
+        },
+        "GeoKV-BP": {
+          "latency_us": 230.4,
+          "cgraph_us": 228.35,
+          "speedup_vs_bf16_sdpa": 0.538,
+          "cgraph_speedup_vs_bf16_sdpa": 0.543,
+          "true_bits_per_elem": 2.9198,
+          "compression_vs_bf16": 5.48,
+          "total_kv_bytes": 6123160,
+          "effective_bw_gbs": 26.58
+        },
+        "GeoKV-VQ": {
+          "latency_us": 188.42,
+          "cgraph_us": 82.94,
+          "speedup_vs_bf16_sdpa": 0.658,
+          "cgraph_speedup_vs_bf16_sdpa": 1.494,
+          "true_bits_per_elem": 2.9243,
+          "compression_vs_bf16": 5.471,
+          "total_kv_bytes": 6132672,
+          "effective_bw_gbs": 32.55
+        },
+        "GeoKV-VQ2B": {
+          "latency_us": 192.51,
+          "cgraph_us": 78.85,
+          "speedup_vs_bf16_sdpa": 0.644,
+          "cgraph_speedup_vs_bf16_sdpa": 1.571,
+          "true_bits_per_elem": 2.4238,
+          "compression_vs_bf16": 6.601,
+          "total_kv_bytes": 5083072,
+          "effective_bw_gbs": 26.4
+        }
+      }
+    },
+    {
+      "model_shape": "Llama-3.1-8B",
+      "B": 1,
+      "H_q": 32,
+      "H_kv": 8,
+      "G": 4,
+      "D": 128,
+      "L": 32768,
+      "bf16_sdpa": {
+        "best_backend": "cudnn_gqa_us",
+        "best_us": 785.41,
+        "bf16_kv_bytes": 134217728,
+        "bf16_effective_bw_gbs": 170.89,
+        "details": {
+          "cudnn_gqa_us": 785.41,
+          "flash_gqa_err": "No available kernel. Aborting execution.",
+          "efficient_gqa_err": "No available kernel. Aborting execution.",
+          "auto_gqa_us": 14833.66,
+          "cudnn_exp_us": 1797.12,
+          "efficient_exp_us": 3566.59
+        }
+      },
+      "geokv": {
+        "GeoKV-BM": {
+          "latency_us": 657.41,
+          "cgraph_us": 654.34,
+          "speedup_vs_bf16_sdpa": 1.195,
+          "cgraph_speedup_vs_bf16_sdpa": 1.2,
+          "true_bits_per_elem": 2.6987,
+          "compression_vs_bf16": 5.929,
+          "total_kv_bytes": 22638216,
+          "effective_bw_gbs": 34.44
+        },
+        "GeoKV-BP": {
+          "latency_us": 221.18,
+          "cgraph_us": 219.14,
+          "speedup_vs_bf16_sdpa": 3.551,
+          "cgraph_speedup_vs_bf16_sdpa": 3.584,
+          "true_bits_per_elem": 2.6987,
+          "compression_vs_bf16": 5.929,
+          "total_kv_bytes": 22638232,
+          "effective_bw_gbs": 102.35
+        },
+        "GeoKV-VQ": {
+          "latency_us": 223.23,
+          "cgraph_us": 222.21,
+          "speedup_vs_bf16_sdpa": 3.518,
+          "cgraph_speedup_vs_bf16_sdpa": 3.535,
+          "true_bits_per_elem": 2.6998,
+          "compression_vs_bf16": 5.926,
+          "total_kv_bytes": 22647744,
+          "effective_bw_gbs": 101.45
+        },
+        "GeoKV-VQ2B": {
+          "latency_us": 245.76,
+          "cgraph_us": 244.74,
+          "speedup_vs_bf16_sdpa": 3.196,
+          "cgraph_speedup_vs_bf16_sdpa": 3.209,
+          "true_bits_per_elem": 2.1997,
+          "compression_vs_bf16": 7.274,
+          "total_kv_bytes": 18452416,
+          "effective_bw_gbs": 75.08
+        }
+      }
+    },
+    {
+      "model_shape": "Llama-3.1-8B",
+      "B": 1,
+      "H_q": 32,
+      "H_kv": 8,
+      "G": 4,
+      "D": 128,
+      "L": 65536,
+      "bf16_sdpa": {
+        "best_backend": "cudnn_gqa_us",
+        "best_us": 1380.35,
+        "bf16_kv_bytes": 268435456,
+        "bf16_effective_bw_gbs": 194.47,
+        "details": {
+          "cudnn_gqa_us": 1380.35,
+          "flash_gqa_err": "No available kernel. Aborting execution.",
+          "efficient_gqa_err": "No available kernel. Aborting execution.",
+          "auto_gqa_us": 29750.27,
+          "cudnn_exp_us": 3588.1,
+          "efficient_exp_us": 7162.88
+        }
+      },
+      "geokv": {
+        "GeoKV-BM": {
+          "latency_us": 295.94,
+          "cgraph_us": 293.89,
+          "speedup_vs_bf16_sdpa": 4.664,
+          "cgraph_speedup_vs_bf16_sdpa": 4.697,
+          "true_bits_per_elem": 2.6618,
+          "compression_vs_bf16": 6.011,
+          "total_kv_bytes": 44658312,
+          "effective_bw_gbs": 150.91
+        },
+        "GeoKV-BP": {
+          "latency_us": 380.93,
+          "cgraph_us": 379.9,
+          "speedup_vs_bf16_sdpa": 3.624,
+          "cgraph_speedup_vs_bf16_sdpa": 3.633,
+          "true_bits_per_elem": 2.6618,
+          "compression_vs_bf16": 6.011,
+          "total_kv_bytes": 44658328,
+          "effective_bw_gbs": 117.24
+        },
+        "GeoKV-VQ": {
+          "latency_us": 428.03,
+          "cgraph_us": 427.01,
+          "speedup_vs_bf16_sdpa": 3.225,
+          "cgraph_speedup_vs_bf16_sdpa": 3.233,
+          "true_bits_per_elem": 2.6624,
+          "compression_vs_bf16": 6.01,
+          "total_kv_bytes": 44667840,
+          "effective_bw_gbs": 104.36
+        },
+        "GeoKV-VQ2B": {
+          "latency_us": 459.78,
+          "cgraph_us": 457.73,
+          "speedup_vs_bf16_sdpa": 3.002,
+          "cgraph_speedup_vs_bf16_sdpa": 3.016,
+          "true_bits_per_elem": 2.1623,
+          "compression_vs_bf16": 7.399,
+          "total_kv_bytes": 36278208,
+          "effective_bw_gbs": 78.9
+        }
+      }
+    },
+    {
+      "model_shape": "Llama-3.1-8B",
+      "B": 1,
+      "H_q": 32,
+      "H_kv": 8,
+      "G": 4,
+      "D": 128,
+      "L": 131072,
+      "bf16_sdpa": {
+        "best_backend": "cudnn_gqa_us",
+        "best_us": 1807.36,
+        "bf16_kv_bytes": 536870912,
+        "bf16_effective_bw_gbs": 297.05,
+        "details": {
+          "cudnn_gqa_us": 1807.36,
+          "flash_gqa_err": "No available kernel. Aborting execution.",
+          "efficient_gqa_err": "No available kernel. Aborting execution.",
+          "auto_gqa_us": 59435.01
+        }
+      },
+      "geokv": {
+        "GeoKV-BM": {
+          "latency_us": 568.32,
+          "cgraph_us": 571.39,
+          "speedup_vs_bf16_sdpa": 3.18,
+          "cgraph_speedup_vs_bf16_sdpa": 3.163,
+          "true_bits_per_elem": 2.6434,
+          "compression_vs_bf16": 6.053,
+          "total_kv_bytes": 88698504,
+          "effective_bw_gbs": 156.07
+        },
+        "GeoKV-BP": {
+          "latency_us": 741.44,
+          "cgraph_us": 740.35,
+          "speedup_vs_bf16_sdpa": 2.438,
+          "cgraph_speedup_vs_bf16_sdpa": 2.441,
+          "true_bits_per_elem": 2.6434,
+          "compression_vs_bf16": 6.053,
+          "total_kv_bytes": 88698520,
+          "effective_bw_gbs": 119.63
+        },
+        "GeoKV-VQ": {
+          "latency_us": 835.58,
+          "cgraph_us": 835.58,
+          "speedup_vs_bf16_sdpa": 2.163,
+          "cgraph_speedup_vs_bf16_sdpa": 2.163,
+          "true_bits_per_elem": 2.6437,
+          "compression_vs_bf16": 6.052,
+          "total_kv_bytes": 88708032,
+          "effective_bw_gbs": 106.16
+        },
+        "GeoKV-VQ2B": {
+          "latency_us": 907.26,
+          "cgraph_us": 905.22,
+          "speedup_vs_bf16_sdpa": 1.992,
+          "cgraph_speedup_vs_bf16_sdpa": 1.997,
+          "true_bits_per_elem": 2.1437,
+          "compression_vs_bf16": 7.464,
+          "total_kv_bytes": 71929792,
+          "effective_bw_gbs": 79.28
+        }
+      }
+    },
+    {
+      "model_shape": "Llama-3.1-70B",
+      "B": 1,
+      "H_q": 64,
+      "H_kv": 8,
+      "G": 8,
+      "D": 128,
+      "L": 8192,
+      "bf16_sdpa": {
+        "best_backend": "cudnn_gqa_us",
+        "best_us": 124.03,
+        "bf16_kv_bytes": 33554432,
+        "bf16_effective_bw_gbs": 270.53,
+        "details": {
+          "cudnn_gqa_us": 124.03,
+          "flash_gqa_err": "No available kernel. Aborting execution.",
+          "efficient_gqa_err": "No available kernel. Aborting execution.",
+          "auto_gqa_us": 7306.24,
+          "cudnn_exp_us": 802.82,
+          "efficient_exp_us": 1348.61
+        }
+      },
+      "geokv": {
+        "GeoKV-BM": {
+          "latency_us": 221.18,
+          "cgraph_us": 131.07,
+          "speedup_vs_bf16_sdpa": 0.561,
+          "cgraph_speedup_vs_bf16_sdpa": 0.946,
+          "true_bits_per_elem": 2.9197,
+          "compression_vs_bf16": 5.48,
+          "total_kv_bytes": 6123144,
+          "effective_bw_gbs": 27.68
+        },
+        "GeoKV-BP": {
+          "latency_us": 270.34,
+          "cgraph_us": 267.26,
+          "speedup_vs_bf16_sdpa": 0.459,
+          "cgraph_speedup_vs_bf16_sdpa": 0.464,
+          "true_bits_per_elem": 2.9198,
+          "compression_vs_bf16": 5.48,
+          "total_kv_bytes": 6123160,
+          "effective_bw_gbs": 22.65
+        },
+        "GeoKV-VQ": {
+          "latency_us": 249.86,
+          "cgraph_us": 169.98,
+          "speedup_vs_bf16_sdpa": 0.496,
+          "cgraph_speedup_vs_bf16_sdpa": 0.73,
+          "true_bits_per_elem": 2.9243,
+          "compression_vs_bf16": 5.471,
+          "total_kv_bytes": 6132672,
+          "effective_bw_gbs": 24.54
+        },
+        "GeoKV-VQ2B": {
+          "latency_us": 150.53,
+          "cgraph_us": 146.43,
+          "speedup_vs_bf16_sdpa": 0.824,
+          "cgraph_speedup_vs_bf16_sdpa": 0.847,
+          "true_bits_per_elem": 2.4238,
+          "compression_vs_bf16": 6.601,
+          "total_kv_bytes": 5083072,
+          "effective_bw_gbs": 33.77
+        }
+      }
+    },
+    {
+      "model_shape": "Llama-3.1-70B",
+      "B": 1,
+      "H_q": 64,
+      "H_kv": 8,
+      "G": 8,
+      "D": 128,
+      "L": 32768,
+      "bf16_sdpa": {
+        "best_backend": "cudnn_gqa_us",
+        "best_us": 741.38,
+        "bf16_kv_bytes": 134217728,
+        "bf16_effective_bw_gbs": 181.04,
+        "details": {
+          "cudnn_gqa_us": 741.38,
+          "flash_gqa_err": "No available kernel. Aborting execution.",
+          "efficient_gqa_err": "No available kernel. Aborting execution.",
+          "auto_gqa_us": 28374.02,
+          "cudnn_exp_us": 3196.93,
+          "efficient_exp_us": 5409.79
+        }
+      },
+      "geokv": {
+        "GeoKV-BM": {
+          "latency_us": 681.98,
+          "cgraph_us": 678.91,
+          "speedup_vs_bf16_sdpa": 1.087,
+          "cgraph_speedup_vs_bf16_sdpa": 1.092,
+          "true_bits_per_elem": 2.7056,
+          "compression_vs_bf16": 5.914,
+          "total_kv_bytes": 22696008,
+          "effective_bw_gbs": 33.28
+        },
+        "GeoKV-BP": {
+          "latency_us": 221.18,
+          "cgraph_us": 219.14,
+          "speedup_vs_bf16_sdpa": 3.352,
+          "cgraph_speedup_vs_bf16_sdpa": 3.383,
+          "true_bits_per_elem": 2.7056,
+          "compression_vs_bf16": 5.914,
+          "total_kv_bytes": 22696024,
+          "effective_bw_gbs": 102.61
+        },
+        "GeoKV-VQ": {
+          "latency_us": 222.4,
+          "cgraph_us": 221.18,
+          "speedup_vs_bf16_sdpa": 3.334,
+          "cgraph_speedup_vs_bf16_sdpa": 3.352,
+          "true_bits_per_elem": 2.7067,
+          "compression_vs_bf16": 5.911,
+          "total_kv_bytes": 22705536,
+          "effective_bw_gbs": 102.09
+        },
+        "GeoKV-VQ2B": {
+          "latency_us": 245.76,
+          "cgraph_us": 243.71,
+          "speedup_vs_bf16_sdpa": 3.017,
+          "cgraph_speedup_vs_bf16_sdpa": 3.042,
+          "true_bits_per_elem": 2.2066,
+          "compression_vs_bf16": 7.251,
+          "total_kv_bytes": 18510208,
+          "effective_bw_gbs": 75.32
+        }
+      }
+    },
+    {
+      "model_shape": "Llama-3.1-70B",
+      "B": 1,
+      "H_q": 64,
+      "H_kv": 8,
+      "G": 8,
+      "D": 128,
+      "L": 65536,
+      "bf16_sdpa": {
+        "best_backend": "cudnn_gqa_us",
+        "best_us": 913.41,
+        "bf16_kv_bytes": 268435456,
+        "bf16_effective_bw_gbs": 293.88,
+        "details": {
+          "cudnn_gqa_us": 913.41,
+          "flash_gqa_err": "No available kernel. Aborting execution.",
+          "efficient_gqa_err": "No available kernel. Aborting execution.",
+          "auto_gqa_us": 57277.44
+        }
+      },
+      "geokv": {
+        "GeoKV-BM": {
+          "latency_us": 295.94,
+          "cgraph_us": 294.91,
+          "speedup_vs_bf16_sdpa": 3.087,
+          "cgraph_speedup_vs_bf16_sdpa": 3.097,
+          "true_bits_per_elem": 2.6653,
+          "compression_vs_bf16": 6.003,
+          "total_kv_bytes": 44716104,
+          "effective_bw_gbs": 151.1
+        },
+        "GeoKV-BP": {
+          "latency_us": 381.95,
+          "cgraph_us": 379.9,
+          "speedup_vs_bf16_sdpa": 2.391,
+          "cgraph_speedup_vs_bf16_sdpa": 2.404,
+          "true_bits_per_elem": 2.6653,
+          "compression_vs_bf16": 6.003,
+          "total_kv_bytes": 44716120,
+          "effective_bw_gbs": 117.07
+        },
+        "GeoKV-VQ": {
+          "latency_us": 429.06,
+          "cgraph_us": 427.01,
+          "speedup_vs_bf16_sdpa": 2.129,
+          "cgraph_speedup_vs_bf16_sdpa": 2.139,
+          "true_bits_per_elem": 2.6659,
+          "compression_vs_bf16": 6.002,
+          "total_kv_bytes": 44725632,
+          "effective_bw_gbs": 104.24
+        },
+        "GeoKV-VQ2B": {
+          "latency_us": 460.8,
+          "cgraph_us": 458.75,
+          "speedup_vs_bf16_sdpa": 1.982,
+          "cgraph_speedup_vs_bf16_sdpa": 1.991,
+          "true_bits_per_elem": 2.1658,
+          "compression_vs_bf16": 7.388,
+          "total_kv_bytes": 36336000,
+          "effective_bw_gbs": 78.85
+        }
+      }
+    },
+    {
+      "model_shape": "Llama-3.1-70B",
+      "B": 1,
+      "H_q": 64,
+      "H_kv": 8,
+      "G": 8,
+      "D": 128,
+      "L": 131072,
+      "bf16_sdpa": {
+        "best_backend": "cudnn_gqa_us",
+        "best_us": 1815.55,
+        "bf16_kv_bytes": 536870912,
+        "bf16_effective_bw_gbs": 295.71,
+        "details": {
+          "cudnn_gqa_us": 1815.55,
+          "flash_gqa_err": "No available kernel. Aborting execution.",
+          "efficient_gqa_err": "No available kernel. Aborting execution.",
+          "auto_gqa_us": 746331.12
+        }
+      },
+      "geokv": {
+        "GeoKV-BM": {
+          "latency_us": 566.27,
+          "cgraph_us": 565.25,
+          "speedup_vs_bf16_sdpa": 3.206,
+          "cgraph_speedup_vs_bf16_sdpa": 3.212,
+          "true_bits_per_elem": 2.6451,
+          "compression_vs_bf16": 6.049,
+          "total_kv_bytes": 88756296,
+          "effective_bw_gbs": 156.74
+        },
+        "GeoKV-BP": {
+          "latency_us": 739.33,
+          "cgraph_us": 738.3,
+          "speedup_vs_bf16_sdpa": 2.456,
+          "cgraph_speedup_vs_bf16_sdpa": 2.459,
+          "true_bits_per_elem": 2.6451,
+          "compression_vs_bf16": 6.049,
+          "total_kv_bytes": 88756312,
+          "effective_bw_gbs": 120.05
+        },
+        "GeoKV-VQ": {
+          "latency_us": 834.72,
+          "cgraph_us": 827.39,
+          "speedup_vs_bf16_sdpa": 2.175,
+          "cgraph_speedup_vs_bf16_sdpa": 2.194,
+          "true_bits_per_elem": 2.6454,
+          "compression_vs_bf16": 6.048,
+          "total_kv_bytes": 88765824,
+          "effective_bw_gbs": 106.34
+        },
+        "GeoKV-VQ2B": {
+          "latency_us": 893.95,
+          "cgraph_us": 892.93,
+          "speedup_vs_bf16_sdpa": 2.031,
+          "cgraph_speedup_vs_bf16_sdpa": 2.033,
+          "true_bits_per_elem": 2.1454,
+          "compression_vs_bf16": 7.458,
+          "total_kv_bytes": 71987584,
+          "effective_bw_gbs": 80.53
+        }
+      }
+    },
+    {
+      "model_shape": "Qwen2.5-7B",
+      "B": 4,
+      "H_q": 28,
+      "H_kv": 4,
+      "G": 7,
+      "D": 128,
+      "L": 32768,
+      "bf16_sdpa": {
+        "best_backend": "cudnn_gqa_us",
+        "best_us": 795.65,
+        "bf16_kv_bytes": 268435456,
+        "bf16_effective_bw_gbs": 337.38,
+        "details": {
+          "cudnn_gqa_us": 795.65,
+          "flash_gqa_err": "No available kernel. Aborting execution.",
+          "efficient_gqa_err": "No available kernel. Aborting execution.",
+          "auto_gqa_us": 49657.86
+        }
+      },
+      "geokv": {
+        "GeoKV-BM": {
+          "latency_us": 292.86,
+          "cgraph_us": 291.84,
+          "speedup_vs_bf16_sdpa": 2.717,
+          "cgraph_speedup_vs_bf16_sdpa": 2.726,
+          "true_bits_per_elem": 2.6761,
+          "compression_vs_bf16": 5.979,
+          "total_kv_bytes": 44896840,
+          "effective_bw_gbs": 153.3
+        },
+        "GeoKV-BP": {
+          "latency_us": 419.84,
+          "cgraph_us": 418.82,
+          "speedup_vs_bf16_sdpa": 1.895,
+          "cgraph_speedup_vs_bf16_sdpa": 1.9,
+          "true_bits_per_elem": 2.6761,
+          "compression_vs_bf16": 5.979,
+          "total_kv_bytes": 44896856,
+          "effective_bw_gbs": 106.94
+        },
+        "GeoKV-VQ": {
+          "latency_us": 424.96,
+          "cgraph_us": 423.94,
+          "speedup_vs_bf16_sdpa": 1.872,
+          "cgraph_speedup_vs_bf16_sdpa": 1.877,
+          "true_bits_per_elem": 2.6766,
+          "compression_vs_bf16": 5.978,
+          "total_kv_bytes": 44906368,
+          "effective_bw_gbs": 105.67
+        },
+        "GeoKV-VQ2B": {
+          "latency_us": 456.7,
+          "cgraph_us": 454.66,
+          "speedup_vs_bf16_sdpa": 1.742,
+          "cgraph_speedup_vs_bf16_sdpa": 1.75,
+          "true_bits_per_elem": 2.1769,
+          "compression_vs_bf16": 7.35,
+          "total_kv_bytes": 36522880,
+          "effective_bw_gbs": 79.97
+        }
+      }
+    },
+    {
+      "model_shape": "Qwen2.5-7B",
+      "B": 8,
+      "H_q": 28,
+      "H_kv": 4,
+      "G": 7,
+      "D": 128,
+      "L": 32768,
+      "bf16_sdpa": {
+        "best_backend": "cudnn_gqa_us",
+        "best_us": 1793.02,
+        "bf16_kv_bytes": 536870912,
+        "bf16_effective_bw_gbs": 299.42,
+        "details": {
+          "cudnn_gqa_us": 1793.02,
+          "flash_gqa_err": "No available kernel. Aborting execution.",
+          "efficient_gqa_err": "No available kernel. Aborting execution.",
+          "auto_gqa_us": 442502.14
+        }
+      },
+      "geokv": {
+        "GeoKV-BM": {
+          "latency_us": 545.79,
+          "cgraph_us": 543.74,
+          "speedup_vs_bf16_sdpa": 3.285,
+          "cgraph_speedup_vs_bf16_sdpa": 3.298,
+          "true_bits_per_elem": 2.6716,
+          "compression_vs_bf16": 5.989,
+          "total_kv_bytes": 89645256,
+          "effective_bw_gbs": 164.25
+        },
+        "GeoKV-BP": {
+          "latency_us": 694.27,
+          "cgraph_us": 692.22,
+          "speedup_vs_bf16_sdpa": 2.583,
+          "cgraph_speedup_vs_bf16_sdpa": 2.59,
+          "true_bits_per_elem": 2.6716,
+          "compression_vs_bf16": 5.989,
+          "total_kv_bytes": 89645272,
+          "effective_bw_gbs": 129.12
+        },
+        "GeoKV-VQ": {
+          "latency_us": 815.1,
+          "cgraph_us": 813.06,
+          "speedup_vs_bf16_sdpa": 2.2,
+          "cgraph_speedup_vs_bf16_sdpa": 2.205,
+          "true_bits_per_elem": 2.6719,
+          "compression_vs_bf16": 5.988,
+          "total_kv_bytes": 89654784,
+          "effective_bw_gbs": 109.99
+        },
+        "GeoKV-VQ2B": {
+          "latency_us": 808.96,
+          "cgraph_us": 807.94,
+          "speedup_vs_bf16_sdpa": 2.216,
+          "cgraph_speedup_vs_bf16_sdpa": 2.219,
+          "true_bits_per_elem": 2.1724,
+          "compression_vs_bf16": 7.365,
+          "total_kv_bytes": 72894976,
+          "effective_bw_gbs": 90.11
+        }
+      }
+    },
+    {
+      "model_shape": "Llama-3.1-8B",
+      "B": 4,
+      "H_q": 32,
+      "H_kv": 8,
+      "G": 4,
+      "D": 128,
+      "L": 32768,
+      "bf16_sdpa": {
+        "best_backend": "cudnn_gqa_us",
+        "best_us": 1792.0,
+        "bf16_kv_bytes": 536870912,
+        "bf16_effective_bw_gbs": 299.59,
+        "details": {
+          "cudnn_gqa_us": 1792.0,
+          "flash_gqa_err": "No available kernel. Aborting execution.",
+          "efficient_gqa_err": "No available kernel. Aborting execution.",
+          "auto_gqa_us": 59400.19
+        }
+      },
+      "geokv": {
+        "GeoKV-BM": {
+          "latency_us": 543.74,
+          "cgraph_us": 543.74,
+          "speedup_vs_bf16_sdpa": 3.296,
+          "cgraph_speedup_vs_bf16_sdpa": 3.296,
+          "true_bits_per_elem": 2.6716,
+          "compression_vs_bf16": 5.989,
+          "total_kv_bytes": 89645256,
+          "effective_bw_gbs": 164.87
+        },
+        "GeoKV-BP": {
+          "latency_us": 697.34,
+          "cgraph_us": 695.3,
+          "speedup_vs_bf16_sdpa": 2.57,
+          "cgraph_speedup_vs_bf16_sdpa": 2.577,
+          "true_bits_per_elem": 2.6716,
+          "compression_vs_bf16": 5.989,
+          "total_kv_bytes": 89645272,
+          "effective_bw_gbs": 128.55
+        },
+        "GeoKV-VQ": {
+          "latency_us": 818.18,
+          "cgraph_us": 817.15,
+          "speedup_vs_bf16_sdpa": 2.19,
+          "cgraph_speedup_vs_bf16_sdpa": 2.193,
+          "true_bits_per_elem": 2.6719,
+          "compression_vs_bf16": 5.988,
+          "total_kv_bytes": 89654784,
+          "effective_bw_gbs": 109.58
+        },
+        "GeoKV-VQ2B": {
+          "latency_us": 812.03,
+          "cgraph_us": 811.01,
+          "speedup_vs_bf16_sdpa": 2.207,
+          "cgraph_speedup_vs_bf16_sdpa": 2.21,
+          "true_bits_per_elem": 2.1724,
+          "compression_vs_bf16": 7.365,
+          "total_kv_bytes": 72894976,
+          "effective_bw_gbs": 89.77
+        }
+      }
+    },
+    {
+      "model_shape": "Llama-3.1-8B",
+      "B": 8,
+      "H_q": 32,
+      "H_kv": 8,
+      "G": 4,
+      "D": 128,
+      "L": 32768,
+      "bf16_sdpa": {
+        "best_backend": "cudnn_gqa_us",
+        "best_us": 3195.07,
+        "bf16_kv_bytes": 1073741824,
+        "bf16_effective_bw_gbs": 336.06,
+        "details": {
+          "cudnn_gqa_us": 3195.07,
+          "flash_gqa_err": "No available kernel. Aborting execution.",
+          "efficient_gqa_err": "No available kernel. Aborting execution.",
+          "auto_gqa_us": 1030398.93
+        }
+      },
+      "geokv": {
+        "GeoKV-BM": {
+          "latency_us": 2802.69,
+          "cgraph_us": 1177.6,
+          "speedup_vs_bf16_sdpa": 1.14,
+          "cgraph_speedup_vs_bf16_sdpa": 2.713,
+          "true_bits_per_elem": 2.6591,
+          "compression_vs_bf16": 6.017,
+          "total_kv_bytes": 178448584,
+          "effective_bw_gbs": 63.67
+        },
+        "GeoKV-BP": {
+          "latency_us": 1396.74,
+          "cgraph_us": 1404.93,
+          "speedup_vs_bf16_sdpa": 2.288,
+          "cgraph_speedup_vs_bf16_sdpa": 2.274,
+          "true_bits_per_elem": 2.6591,
+          "compression_vs_bf16": 6.017,
+          "total_kv_bytes": 178448600,
+          "effective_bw_gbs": 127.76
+        },
+        "GeoKV-VQ": {
+          "latency_us": 1667.07,
+          "cgraph_us": 1665.02,
+          "speedup_vs_bf16_sdpa": 1.917,
+          "cgraph_speedup_vs_bf16_sdpa": 1.919,
+          "true_bits_per_elem": 2.6592,
+          "compression_vs_bf16": 6.017,
+          "total_kv_bytes": 178458112,
+          "effective_bw_gbs": 107.05
+        },
+        "GeoKV-VQ2B": {
+          "latency_us": 1679.36,
+          "cgraph_us": 1676.29,
+          "speedup_vs_bf16_sdpa": 1.903,
+          "cgraph_speedup_vs_bf16_sdpa": 1.906,
+          "true_bits_per_elem": 2.1599,
+          "compression_vs_bf16": 7.408,
+          "total_kv_bytes": 144945664,
+          "effective_bw_gbs": 86.31
+        }
+      }
+    }
+  ]
+}
