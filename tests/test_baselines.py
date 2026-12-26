@@ -154,3 +154,44 @@ def test_gpu_baseline_cache_matches_cpu_reference_and_dequant(method: str) -> No
     assert lo <= mb.true_bits_per_elem <= hi, (
         f"Unexpected allocated true_bits for {method} at 4K: {mb.true_bits_per_elem:.4f} not in [{lo}, {hi}]"
     )
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["kivi_4bit", "kivi_2bit", "turboquant_mse", "turboquant_prod", "polarquant", "polarquant_4b"],
+)
+def test_gpu_baseline_no_fp16_overflow_on_qwen_outliers(method: str) -> None:
+    """Regression test: Qwen2.5 Layer-0 attention queries/keys routinely reach magnitude ~300-400,
+    where unscaled FP16 Q@K^T exceeds 65504 -> +inf -> NaN. BF16 matmul + pre-scaled Q must stay finite.
+    """
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from geokv.hf_baselines import BaselineConfig, BaselineLayerCache
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(99)
+    b, h_kv, g, d, l_seq = 1, 2, 7, 128, 256
+    k_t = torch.randn((b, h_kv, l_seq, d), device=device, dtype=torch.bfloat16) * 2.0
+    v_t = torch.randn((b, h_kv, l_seq, d), device=device, dtype=torch.bfloat16)
+    q_t = torch.randn((b, h_kv * g, 1, d), device=device, dtype=torch.bfloat16) * 2.0
+    # Inject Qwen2.5-scale outlier channels (~350 magnitude -> Q@K^T > 120,000 before scaling!)
+    k_t[:, :, :, 0] = 350.0
+    q_t[:, :, :, 0] = 350.0
+
+    cfg = BaselineConfig(method=method, group_size=64, residual_len=128, sink_size=4, local_window=32, flush_block=16, center=True)  # type: ignore[arg-type]
+    cache = BaselineLayerCache(b, h_kv, d, cfg, device)
+    cache.append(k_t, v_t)
+    out = cache.decode_attention(q_t)
+    assert torch.isfinite(out).all(), f"Non-finite decode output on Qwen2.5 outlier scale for {method}"
+    kd, vd = cache.dequantize_all_bf16()
+    assert torch.isfinite(kd).all() and torch.isfinite(vd).all(), f"Non-finite dequant for {method}"
+    # Verify exact centering parity on non-saturating query (where BF16 ULP=2.0 around 350 doesn't shift softmax by e^62)
+    q_norm = torch.randn((b, h_kv * g, 1, d), device=device, dtype=torch.bfloat16)
+    out_n = cache.decode_attention(q_norm)
+    ref_sdpa = torch.nn.functional.scaled_dot_product_attention(q_norm, kd, vd, enable_gqa=True)
+    rel = float(torch.linalg.norm(out_n.float() - ref_sdpa.float()) / torch.linalg.norm(ref_sdpa.float()).clamp(min=1e-6))
+    tol = 0.06 if method == "turboquant_prod" else 0.03
+    assert rel < tol, f"Centered decode_attention vs dequant SDPA mismatch for {method}: rel={rel:.5f}"
+    mb = cache.measure_allocated_memory(include_shared_assets=False)
+    assert mb.precond_bytes == 2 * b * h_kv * d * 2, f"Expected mu_k+mu_v bytes counted in precond_bytes, got {mb.precond_bytes}"

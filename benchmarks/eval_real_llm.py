@@ -121,26 +121,27 @@ class _GenerateDecodeTimer(LogitsProcessor):
 
 
 def _make_baseline_suite(compact: bool = False) -> List[Tuple[str, BaselineConfig]]:
-    """Standard SOTA baseline suite: both paper-default AND GeoKV sink/local-matched variants."""
+    """Standard SOTA baseline suite: paper-default, +Sinks/Local (+SL), AND +GeoKV-Centering (+CSL) ablations."""
     if compact:
         return [
             ("KIVI-4bit", BaselineConfig(method="kivi_4bit", group_size=64, residual_len=128, sink_size=0)),
-            ("KIVI-2bit", BaselineConfig(method="kivi_2bit", group_size=64, residual_len=128, sink_size=0)),
-            ("TurboQuant-MSE+SL", BaselineConfig(method="turboquant_mse", sink_size=4, local_window=32, flush_block=16)),
-            ("QJL+SL", BaselineConfig(method="turboquant_prod", sink_size=4, local_window=32, flush_block=16)),
-            ("PolarQuant+SL", BaselineConfig(method="polarquant", sink_size=4, local_window=32, flush_block=16)),
+            ("KIVI-2bit+Sinks", BaselineConfig(method="kivi_2bit", group_size=64, residual_len=128, sink_size=4)),
+            ("TurboQuant-MSE+SL", BaselineConfig(method="turboquant_mse", sink_size=4, local_window=32, flush_block=16, center=False)),
+            ("TurboQuant-MSE+CSL", BaselineConfig(method="turboquant_mse", sink_size=4, local_window=32, flush_block=16, center=True)),
+            ("QJL+CSL", BaselineConfig(method="turboquant_prod", sink_size=4, local_window=32, flush_block=16, center=True)),
+            ("PolarQuant+CSL", BaselineConfig(method="polarquant", sink_size=4, local_window=32, flush_block=16, center=True)),
         ]
     return [
         ("KIVI-4bit", BaselineConfig(method="kivi_4bit", group_size=64, residual_len=128, sink_size=0)),
         ("KIVI-2bit", BaselineConfig(method="kivi_2bit", group_size=64, residual_len=128, sink_size=0)),
         ("KIVI-2bit+Sinks", BaselineConfig(method="kivi_2bit", group_size=64, residual_len=128, sink_size=4)),
-        ("TurboQuant-MSE", BaselineConfig(method="turboquant_mse", sink_size=0, local_window=0)),
-        ("TurboQuant-MSE+SL", BaselineConfig(method="turboquant_mse", sink_size=4, local_window=32, flush_block=16)),
-        ("QJL", BaselineConfig(method="turboquant_prod", sink_size=0, local_window=0)),
-        ("QJL+SL", BaselineConfig(method="turboquant_prod", sink_size=4, local_window=32, flush_block=16)),
-        ("PolarQuant", BaselineConfig(method="polarquant", sink_size=0, local_window=0)),
-        ("PolarQuant+SL", BaselineConfig(method="polarquant", sink_size=4, local_window=32, flush_block=16)),
-        ("PolarQuant-4b+SL", BaselineConfig(method="polarquant_4b", sink_size=4, local_window=32, flush_block=16)),
+        ("TurboQuant-MSE+SL", BaselineConfig(method="turboquant_mse", sink_size=4, local_window=32, flush_block=16, center=False)),
+        ("TurboQuant-MSE+CSL", BaselineConfig(method="turboquant_mse", sink_size=4, local_window=32, flush_block=16, center=True)),
+        ("QJL+SL", BaselineConfig(method="turboquant_prod", sink_size=4, local_window=32, flush_block=16, center=False)),
+        ("QJL+CSL", BaselineConfig(method="turboquant_prod", sink_size=4, local_window=32, flush_block=16, center=True)),
+        ("PolarQuant+SL", BaselineConfig(method="polarquant", sink_size=4, local_window=32, flush_block=16, center=False)),
+        ("PolarQuant+CSL", BaselineConfig(method="polarquant", sink_size=4, local_window=32, flush_block=16, center=True)),
+        ("PolarQuant-4b+CSL", BaselineConfig(method="polarquant_4b", sink_size=4, local_window=32, flush_block=16, center=True)),
     ]
 
 
@@ -170,7 +171,7 @@ def eval_wikitext_ppl(
         if (i * stride + prefill_len + eval_len) <= wiki_ids.shape[1]
     ]
 
-    # 1. BF16 exact reference
+    # 1. BF16 exact reference (exact causal evaluation over all ev tokens)
     nll_bf16 = 0.0
     n_tok = 0
     ref_logits_list: List[torch.Tensor] = []
@@ -180,10 +181,10 @@ def eval_wikitext_ppl(
         out = model(pre_ids, use_cache=True)
         pkv = out.past_key_values
         lgs = [out.logits[:, -1:, :].float()]
-        for i in range(ev - 1):
-            o = model(ev_ids[:, i : i + 1], past_key_values=pkv, use_cache=True)
-            pkv = o.past_key_values
+        if ev > 1:
+            o = model(ev_ids[:, :-1], past_key_values=pkv, use_cache=True)
             lgs.append(o.logits.float())
+            del o
         logits = torch.cat(lgs, dim=1)
         nll_bf16 += float(F.cross_entropy(logits.view(-1, logits.size(-1)), ev_ids.view(-1), reduction="sum"))
         n_tok += ev
@@ -271,9 +272,22 @@ def eval_wikitext_ppl(
                     bcache = BaselineHFCache(bcfg, num_layers=num_layers)
                     out = model(pre_ids, past_key_values=bcache, use_cache=True)
                     lgs = [out.logits[:, -1:, :].float()]
-                    for i in range(ev - 1):
-                        o = model(ev_ids[:, i : i + 1], past_key_values=bcache, use_cache=True)
+                    # Flush-boundary-exact evaluation: between flushes the quantized/local
+                    # partition is invariant across queries, so causal SDPA over non-flushing
+                    # spans is mathematically identical to 1-by-1 decode (16x-64x faster!).
+                    pos = 0
+                    n_rem = ev - 1
+                    while pos < n_rem:
+                        lc0 = bcache.layer_caches[0]
+                        if lc0.local_cap == 0:
+                            step = n_rem - pos
+                        else:
+                            room = lc0.local_cap - lc0.local_len
+                            step = min(room, n_rem - pos) if room >= 2 else 1
+                        o = model(ev_ids[:, pos : pos + step], past_key_values=bcache, use_cache=True)
                         lgs.append(o.logits.float())
+                        pos += step
+                        del o
                     logits = torch.cat(lgs, dim=1)
                     nll_sum += float(F.cross_entropy(logits.view(-1, logits.size(-1)), ev_ids.view(-1), reduction="sum"))
                     ref_l = ref_logits_list[wi].to(device)
@@ -619,6 +633,7 @@ def eval_e2e_generate(
     configs: List[Tuple[int, int]],  # list of (batch_size, seq_len)
     gen_tokens: int = 48,
     codecs: Tuple[str, ...] = ("bm", "bp", "vq_2b"),
+    include_baselines: bool = True,
 ) -> List[Dict[str, Any]]:
     """Measure REAL HuggingFace `model.generate()` wall-clock tok/s, pure decode tok/s,
     peak VRAM (`torch.cuda.max_memory_allocated()`), and strict true KV bytes across
@@ -652,6 +667,7 @@ def eval_e2e_generate(
         use_chunked_pre: bool,
         kind: str,
         codec: Optional[str] = None,
+        bcfg: Optional[BaselineConfig] = None,
     ) -> Dict[str, Any]:
         b, l_seq = inp.shape
         gc.collect()
@@ -698,6 +714,44 @@ def eval_e2e_generate(
                 comp = 1.0
                 decode_calls = 0
                 del pkv
+            elif kind == "baseline":
+                assert bcfg is not None
+                with baseline_patched(model):
+                    bcache = BaselineHFCache(bcfg, num_layers=num_layers)
+                    torch.cuda.synchronize()
+                    t_wall0 = time.perf_counter()
+                    if use_chunked_pre:
+                        _ = _prefill_chunked(model, inp[:, :-1], bcache, chunk_size=4096)
+                        attn_m = torch.ones((b, l_seq), device=device, dtype=torch.long)
+                        _ = model.generate(
+                            inp,
+                            attention_mask=attn_m,
+                            max_new_tokens=gen_tokens,
+                            min_new_tokens=gen_tokens,
+                            do_sample=False,
+                            past_key_values=bcache,
+                            logits_processor=lp,
+                            pad_token_id=tok.pad_token_id,
+                        )
+                    else:
+                        _ = model.generate(
+                            inp,
+                            max_new_tokens=gen_tokens,
+                            min_new_tokens=gen_tokens,
+                            do_sample=False,
+                            past_key_values=bcache,
+                            logits_processor=lp,
+                            pad_token_id=tok.pad_token_id,
+                        )
+                    torch.cuda.synchronize()
+                    t_wall = time.perf_counter() - t_wall0
+                    peak_mb = torch.cuda.max_memory_allocated(device) / (1024**2)
+                    mb = bcache.measure_allocated_memory()
+                    kv_bytes = mb.total_bytes
+                    true_bits = mb.true_bits_per_elem
+                    comp = mb.compression_ratio_vs_bf16
+                    decode_calls = bcache.decode_calls
+                    del bcache
             else:
                 assert codec is not None
                 cfg = GeoKVConfig(codec=codec, precond_mode="none")  # type: ignore[arg-type]
@@ -785,6 +839,21 @@ def eval_e2e_generate(
                 r["decode_speedup_vs_bf16"] = None
             geo_res[f"GeoKV-{codec.upper()}"] = r
 
+        e2e_baselines: Dict[str, Any] = {}
+        if include_baselines:
+            for bname, bcfg in [
+                ("KIVI-4bit", BaselineConfig(method="kivi_4bit", group_size=64, residual_len=128, sink_size=0)),
+                ("QJL+CSL", BaselineConfig(method="turboquant_prod", sink_size=4, local_window=32, flush_block=16, center=True)),
+                ("PolarQuant+CSL", BaselineConfig(method="polarquant", sink_size=4, local_window=32, flush_block=16, center=True)),
+            ]:
+                rb = _run_generate_case(inp, use_chunked, "baseline", bcfg=bcfg)
+                if not rb.get("oom") and not bf16_res.get("oom"):
+                    rb["decode_speedup_vs_bf16"] = round(bf16_res["decode_ms_per_step"] / rb["decode_ms_per_step"], 3)
+                    rb["peak_vram_saved_mb"] = round(bf16_res["peak_vram_mb"] - rb["peak_vram_mb"], 1)
+                else:
+                    rb["decode_speedup_vs_bf16"] = None
+                e2e_baselines[bname] = rb
+
         del inp
         torch.cuda.empty_cache()
 
@@ -795,6 +864,7 @@ def eval_e2e_generate(
             "chunked_prefill": use_chunked,
             "bf16": bf16_res,
             "geokv": geo_res,
+            "baselines": e2e_baselines,
         }
         rows.append(row)
         b_str = (
@@ -952,6 +1022,7 @@ def main() -> None:
             configs=e2e_cfgs,
             gen_tokens=args.e2e_gen_tokens,
             codecs=niah_codecs,
+            include_baselines=include_baselines,
         )
 
     out_path = pathlib.Path(args.out)

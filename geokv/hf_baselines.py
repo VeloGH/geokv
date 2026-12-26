@@ -54,6 +54,7 @@ class BaselineConfig:
     sink_size: int = 0            # Optional exact BF16 attention sinks (0 = paper default, 4 = GeoKV-matched)
     local_window: int = 0         # Optional exact BF16 recent window for rotation methods (0 = paper default)
     flush_block: int = 16         # Flush granularity for rotation methods when local_window > 0
+    center: bool = False          # Optional GeoKV-style per-head centering (mu_k, mu_v) ablation
     rotation_seed: int = 2026
     decode_chunk_tokens: int = 4096
 
@@ -169,14 +170,14 @@ def _online_lse_update(
     acc_o: Optional[torch.Tensor],   # [B, H_kv, G, D] fp32
     acc_lse: Optional[torch.Tensor], # [B, H_kv, G, 1] fp32
     scores: torch.Tensor,            # [B, H_kv, G, C] fp32
-    v_chunk: torch.Tensor,           # [B, H_kv, C, D] fp32
+    v_chunk: torch.Tensor,           # [B, H_kv, C, D] bf16/fp16/fp32
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     blk_max = scores.amax(dim=-1, keepdim=True)
     exp_s = torch.exp(scores - blk_max)
     blk_sum = exp_s.sum(dim=-1, keepdim=True)
     blk_lse = blk_max + torch.log(blk_sum.clamp(min=1e-30))
-    # [B, H_kv, G, C] @ [B, H_kv, C, D] -> [B, H_kv, G, D]
-    blk_o = torch.matmul(exp_s / blk_sum.clamp(min=1e-30), v_chunk)
+    w_p = exp_s / blk_sum.clamp(min=1e-30)
+    blk_o = torch.matmul(w_p, v_chunk.float() if v_chunk.dtype != torch.float32 else v_chunk)
 
     if acc_o is None or acc_lse is None:
         return blk_o, blk_lse
@@ -256,6 +257,8 @@ class BaselineLayerCache:
         # Consolidated contiguous quantized buffers (built lazily when appending or kept as compact tensors)
         self._k_bufs: Dict[str, torch.Tensor] = {}
         self._v_bufs: Dict[str, torch.Tensor] = {}
+        self.mu_k: Optional[torch.Tensor] = None
+        self.mu_v: Optional[torch.Tensor] = None
 
         if config.method == "polarquant":
             max_lvl = int(round(math.log2(head_dim)))
@@ -345,6 +348,13 @@ class BaselineLayerCache:
     def _quantize_and_append(self, k_flush: torch.Tensor, v_flush: torch.Tensor) -> None:
         method = self.config.method
         b, h_kv, n_flush, d = k_flush.shape
+        if self.config.center and self.mu_k is None:
+            # Fit per-(batch, head) centering mean once on first flush (exact shift-invariant centering)
+            self.mu_k = k_flush.float().mean(dim=2, keepdim=True).to(torch.bfloat16).contiguous()
+            self.mu_v = v_flush.float().mean(dim=2, keepdim=True).to(torch.bfloat16).contiguous()
+        mu_k_f = self.mu_k.float() if self.mu_k is not None else None
+        mu_v_f = self.mu_v.float() if self.mu_v is not None else None
+
         chunk = 2048
         if method in ("kivi_4bit", "kivi_2bit"):
             gs = self.config.group_size
@@ -354,6 +364,9 @@ class BaselineLayerCache:
             c1 = min(c0 + chunk, n_flush)
             kc = k_flush[:, :, c0:c1, :].float()
             vc = v_flush[:, :, c0:c1, :].float()
+            if mu_k_f is not None and mu_v_f is not None:
+                kc = kc - mu_k_f
+                vc = vc - mu_v_f
             if method in ("kivi_4bit", "kivi_2bit"):
                 bits = 4 if method == "kivi_4bit" else 2
                 self._encode_kivi(kc, vc, bits)
@@ -510,13 +523,15 @@ class BaselineLayerCache:
     def _polar_decode_one(self, bufs: Dict[str, torch.Tensor], c0: int, c1: int, b1: int) -> torch.Tensor:
         n_lvls = self._polar_levels
         d = self.head_dim
-        radii = bufs["radii"][:, :, c0:c1, :].float()
+        radii = bufs["radii"][:, :, c0:c1, :].to(torch.bfloat16)
         lvl1_p = bufs["lvl1"][:, :, c0:c1, :]
         hi_p = bufs["hi"][:, :, c0:c1, :]
 
         idx1 = (_unpack_4bit(lvl1_p, self.assets.shifts4) if b1 == 4 else _unpack_2bit(lvl1_p, self.assets.shifts2)).long()
         cb1 = self.assets.polar_cbs[(1, b1)].float()
-        ang_list: List[torch.Tensor] = [cb1[idx1]]
+        cs_list: List[Tuple[torch.Tensor, torch.Tensor]] = [
+            (torch.cos(cb1).to(torch.bfloat16)[idx1], torch.sin(cb1).to(torch.bfloat16)[idx1])
+        ]
 
         if n_lvls >= 2:
             hi_all = _unpack_2bit(hi_p, self.assets.shifts2).long()
@@ -526,12 +541,14 @@ class BaselineLayerCache:
                 idx_l = hi_all[..., off : off + cnt]
                 off += cnt
                 cb_l = self.assets.polar_cbs[(lvl, self._polar_b_hi)].float()
-                ang_list.append(cb_l[idx_l])
+                cs_list.append(
+                    (torch.cos(cb_l).to(torch.bfloat16)[idx_l], torch.sin(cb_l).to(torch.bfloat16)[idx_l])
+                )
 
         cur = radii
-        for ang in reversed(ang_list):
-            c = cur * torch.cos(ang)
-            s = cur * torch.sin(ang)
+        for cos_a, sin_a in reversed(cs_list):
+            c = cur * cos_a
+            s = cur * sin_a
             cur = torch.stack([c, s], dim=-1).reshape(*cur.shape[:-1], -1)
         return cur
 
@@ -548,26 +565,25 @@ class BaselineLayerCache:
 
     def _unpack_chunk(self, c0: int, c1: int) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         """Unpack quantized chunk [c0:c1] in working space (raw for KIVI; rotated for TQ/Polar).
-        Returns (k_chunk, v_chunk, z_qjl_or_None, rnorm_or_None) in fp32.
+        Returns (k_chunk, v_chunk, z_qjl_or_None, rnorm_or_None) in bfloat16 (TensorCore speed + FP32 dynamic range,
+        preventing FP16 >65504 overflow on Qwen2.5/Llama attention outliers).
         """
         method = self.config.method
         if method in ("kivi_4bit", "kivi_2bit"):
             bits = 4 if method == "kivi_4bit" else 2
             gs = self.config.group_size
             g0, g1 = c0 // gs, c1 // gs
-            kp = self._k_bufs["codes"][:, :, g0:g1, :, :]  # [B, H_kv, ng, D, gs//...]
-            ku = _unpack_4bit(kp, self.assets.shifts4) if bits == 4 else _unpack_2bit(kp, self.assets.shifts2)
-            # [B, H_kv, ng, D, gs] -> [B, H_kv, ng, gs, D]
-            ku = ku.float().transpose(3, 4)
-            k_sc = self._k_bufs["scale"][:, :, g0:g1, :].float().unsqueeze(3)
-            k_mn = self._k_bufs["mn"][:, :, g0:g1, :].float().unsqueeze(3)
+            kp = self._k_bufs["codes"][:, :, g0:g1, :, :]
+            ku = (_unpack_4bit(kp, self.assets.shifts4) if bits == 4 else _unpack_2bit(kp, self.assets.shifts2)).to(torch.bfloat16).transpose(3, 4)
+            k_sc = self._k_bufs["scale"][:, :, g0:g1, :].to(torch.bfloat16).unsqueeze(3)
+            k_mn = self._k_bufs["mn"][:, :, g0:g1, :].to(torch.bfloat16).unsqueeze(3)
             k_hat = (k_mn + ku * k_sc).reshape(self.batch_size, self.num_kv_heads, c1 - c0, self.head_dim)
 
             vp = self._v_bufs["codes"][:, :, c0:c1, :]
-            vu = (_unpack_4bit(vp, self.assets.shifts4) if bits == 4 else _unpack_2bit(vp, self.assets.shifts2)).float()
+            vu = (_unpack_4bit(vp, self.assets.shifts4) if bits == 4 else _unpack_2bit(vp, self.assets.shifts2)).to(torch.bfloat16)
             gs_v = min(gs, self.head_dim)
-            v_sc = self._v_bufs["scale"][:, :, c0:c1, :].float().unsqueeze(-1)
-            v_mn = self._v_bufs["mn"][:, :, c0:c1, :].float().unsqueeze(-1)
+            v_sc = self._v_bufs["scale"][:, :, c0:c1, :].to(torch.bfloat16).unsqueeze(-1)
+            v_mn = self._v_bufs["mn"][:, :, c0:c1, :].to(torch.bfloat16).unsqueeze(-1)
             v_hat = (v_mn + vu.view(self.batch_size, self.num_kv_heads, c1 - c0, self.head_dim // gs_v, gs_v) * v_sc).view(
                 self.batch_size, self.num_kv_heads, c1 - c0, self.head_dim
             )
@@ -576,29 +592,29 @@ class BaselineLayerCache:
         if method == "turboquant_mse":
             km = _unpack_2bit(self._k_bufs["a"][:, :, c0:c1, :], self.assets.shifts2).long()
             ks = _unpack_1bit(self._k_bufs["b"][:, :, c0:c1, :], self.assets.shifts8)
-            k_mags = self.assets.lm1d_3b.float()[km]
+            k_mags = self.assets.lm1d_3b.to(torch.bfloat16)[km]
             k_u = torch.where(ks != 0, -k_mags, k_mags)
-            k_hat = k_u * self._k_bufs["scale"][:, :, c0:c1].float().unsqueeze(-1)
+            k_hat = k_u * self._k_bufs["scale"][:, :, c0:c1].to(torch.bfloat16).unsqueeze(-1)
 
             vc2 = _unpack_2bit(self._v_bufs["a"][:, :, c0:c1, :], self.assets.shifts2)
-            v_mags = self.assets.lm1d_2b.float()[(vc2 & 1).long()]
+            v_mags = self.assets.lm1d_2b.to(torch.bfloat16)[(vc2 & 1).long()]
             v_u = torch.where((vc2 & 2) != 0, -v_mags, v_mags)
-            v_hat = v_u * self._v_bufs["scale"][:, :, c0:c1].float().unsqueeze(-1)
+            v_hat = v_u * self._v_bufs["scale"][:, :, c0:c1].to(torch.bfloat16).unsqueeze(-1)
             return k_hat, v_hat, None, None
 
         if method == "turboquant_prod":
             kc2 = _unpack_2bit(self._k_bufs["a"][:, :, c0:c1, :], self.assets.shifts2)
-            k_mags = self.assets.lm1d_2b.float()[(kc2 & 1).long()]
+            k_mags = self.assets.lm1d_2b.to(torch.bfloat16)[(kc2 & 1).long()]
             k_u = torch.where((kc2 & 2) != 0, -k_mags, k_mags)
-            k_base = k_u * self._k_bufs["scale"][:, :, c0:c1].float().unsqueeze(-1)
+            k_base = k_u * self._k_bufs["scale"][:, :, c0:c1].to(torch.bfloat16).unsqueeze(-1)
             zb = _unpack_1bit(self._k_bufs["z"][:, :, c0:c1, :], self.assets.shifts8)
-            z_sgn = torch.where(zb != 0, 1.0, -1.0)
+            z_sgn = (zb.to(torch.bfloat16) * 2.0) - 1.0
             rnorm = self._k_bufs["rnorm"][:, :, c0:c1].float()
 
             vc2 = _unpack_2bit(self._v_bufs["a"][:, :, c0:c1, :], self.assets.shifts2)
-            v_mags = self.assets.lm1d_2b.float()[(vc2 & 1).long()]
+            v_mags = self.assets.lm1d_2b.to(torch.bfloat16)[(vc2 & 1).long()]
             v_u = torch.where((vc2 & 2) != 0, -v_mags, v_mags)
-            v_hat = v_u * self._v_bufs["scale"][:, :, c0:c1].float().unsqueeze(-1)
+            v_hat = v_u * self._v_bufs["scale"][:, :, c0:c1].to(torch.bfloat16).unsqueeze(-1)
             return k_base, v_hat, z_sgn, rnorm
 
         if method in ("polarquant", "polarquant_4b"):
@@ -622,15 +638,16 @@ class BaselineLayerCache:
         q_g = q.squeeze(2).float().view(b, h_kv, g, d)
         in_rot_space = self.config.method in ("turboquant_mse", "turboquant_prod", "polarquant", "polarquant_4b")
         r_f = self.assets.r_fp16.float() if in_rot_space else None
-        q_work = torch.matmul(q_g, r_f.t()) if r_f is not None else q_g
-        q_proj = (
-            torch.matmul(q_work, self.assets.s_qjl_fp16.float().t())
+        q_work_f = torch.matmul(q_g, r_f.t()) if r_f is not None else q_g
+        q_work_scaled = q_work_f * scale
+        qjl_coef = math.sqrt(math.pi / 2.0) / float(d)
+        q_proj_scaled = (
+            torch.matmul(q_work_f, self.assets.s_qjl_fp16.float().t()) * (qjl_coef * scale)
             if self.config.method == "turboquant_prod"
             else None
         )
-        qjl_coef = math.sqrt(math.pi / 2.0) / float(d)
 
-        # 1. Accumulate quantized tokens in working space (rotated for TQ/Polar, raw for KIVI)
+        # 1. Accumulate quantized tokens in working space (FP32 score accumulation: zero FP16 overflow & zero BF16 logit rounding!)
         acc_q_o: Optional[torch.Tensor] = None
         acc_q_lse: Optional[torch.Tensor] = None
         if self.quant_len > 0:
@@ -641,28 +658,32 @@ class BaselineLayerCache:
             for c0 in range(0, self.quant_len, chunk):
                 c1 = min(c0 + chunk, self.quant_len)
                 kc, vc, z_sgn, rnorm = self._unpack_chunk(c0, c1)
-                scores = torch.matmul(q_work, kc.transpose(-1, -2))
-                if z_sgn is not None and rnorm is not None and q_proj is not None:
-                    scores = scores + qjl_coef * torch.matmul(q_proj, z_sgn.transpose(-1, -2)) * rnorm.unsqueeze(2)
-                scores = scores * scale
+                scores = torch.matmul(q_work_scaled, kc.float().transpose(-1, -2))
+                if z_sgn is not None and rnorm is not None and q_proj_scaled is not None:
+                    scores = scores + torch.matmul(q_proj_scaled, z_sgn.float().transpose(-1, -2)) * rnorm.unsqueeze(2)
                 acc_q_o, acc_q_lse = _online_lse_update(acc_q_o, acc_q_lse, scores, vc)
 
             if acc_q_o is not None and r_f is not None:
                 # Inverse orthogonal rotation back to raw V space
                 acc_q_o = torch.matmul(acc_q_o, r_f)
+            if acc_q_o is not None and acc_q_lse is not None and self.mu_k is not None and self.mu_v is not None:
+                q_mu_k = (q_g * self.mu_k.float()).sum(dim=-1, keepdim=True) * scale
+                acc_q_lse = acc_q_lse + q_mu_k
+                acc_q_o = acc_q_o + self.mu_v.float()
 
-        # 2. Exact BF16 sinks + local/residual buffer (in raw space)
+        # 2. Exact BF16 sinks + local/residual buffer (in raw space, FP32 score accumulation)
         acc_o, acc_lse = acc_q_o, acc_q_lse
+        q_scaled = q_g * scale
         if self.sink_len > 0 and self.sink_k is not None and self.sink_v is not None:
             ks = self.sink_k[:, :, : self.sink_len, :].float()
             vs = self.sink_v[:, :, : self.sink_len, :].float()
-            sc = torch.matmul(q_g, ks.transpose(-1, -2)) * scale
+            sc = torch.matmul(q_scaled, ks.transpose(-1, -2))
             acc_o, acc_lse = _online_lse_update(acc_o, acc_lse, sc, vs)
 
         if self.local_len > 0 and self.local_k is not None and self.local_v is not None:
             kl = self.local_k[:, :, : self.local_len, :].float()
             vl = self.local_v[:, :, : self.local_len, :].float()
-            sc = torch.matmul(q_g, kl.transpose(-1, -2)) * scale
+            sc = torch.matmul(q_scaled, kl.transpose(-1, -2))
             acc_o, acc_lse = _online_lse_update(acc_o, acc_lse, sc, vl)
 
         assert acc_o is not None
@@ -692,14 +713,18 @@ class BaselineLayerCache:
             for c0 in range(0, self.quant_len, chunk):
                 c1 = min(c0 + chunk, self.quant_len)
                 kc, vc, z_sgn, rnorm = self._unpack_chunk(c0, c1)
+                kc_f = kc.float()
+                vc_f = vc.float()
                 if z_sgn is not None and rnorm is not None and s_f is not None:
-                    # Algebraically identical: (q_rot @ S^T) @ z^T == q_rot @ (z @ S)^T
-                    kc = kc + qjl_coef * torch.matmul(z_sgn, s_f) * rnorm.unsqueeze(-1)
+                    kc_f = kc_f + qjl_coef * torch.matmul(z_sgn.float(), s_f) * rnorm.unsqueeze(-1)
                 if r_f is not None:
-                    kc = torch.matmul(kc, r_f)
-                    vc = torch.matmul(vc, r_f)
-                k_out[:, :, pos + c0 : pos + c1, :] = kc.to(torch.bfloat16)
-                v_out[:, :, pos + c0 : pos + c1, :] = vc.to(torch.bfloat16)
+                    kc_f = torch.matmul(kc_f, r_f)
+                    vc_f = torch.matmul(vc_f, r_f)
+                if self.mu_k is not None and self.mu_v is not None:
+                    kc_f = kc_f + self.mu_k.float()
+                    vc_f = vc_f + self.mu_v.float()
+                k_out[:, :, pos + c0 : pos + c1, :] = kc_f.to(torch.bfloat16)
+                v_out[:, :, pos + c0 : pos + c1, :] = vc_f.to(torch.bfloat16)
             pos += self.quant_len
 
         if self.local_len > 0 and self.local_k is not None and self.local_v is not None:
@@ -734,6 +759,8 @@ class BaselineLayerCache:
             "sink_v": self.sink_v,
             "local_k": self.local_k,
             "local_v": self.local_v,
+            "mu_k": self.mu_k,
+            "mu_v": self.mu_v,
         }
         tb = measure_torch_tensor_bytes(all_t)
         k_pay = sum(tb[k] for k in k_pay_t)
@@ -742,6 +769,7 @@ class BaselineLayerCache:
         v_sc = sum(tb[k] for k in v_sc_t)
         sink_b = tb["sink_k"] + tb["sink_v"]
         loc_b = tb["local_k"] + tb["local_v"]
+        pre_b = tb["mu_k"] + tb["mu_v"]
         shared_b = self.assets.runtime_asset_bytes(self.config.method) if include_shared_assets else 0
         bf16_b = 2 * self.batch_size * self.num_kv_heads * self.total_len * self.head_dim * 2
         return MemoryBreakdown(
@@ -756,7 +784,7 @@ class BaselineLayerCache:
             v_scale_bytes=v_sc,
             sink_bytes=sink_b,
             local_bytes=loc_b,
-            precond_bytes=0,
+            precond_bytes=pre_b,
             shared_asset_bytes=shared_b,
             metadata_bytes=64,
             bf16_total_bytes=bf16_b,
@@ -849,7 +877,7 @@ class BaselineHFCache(Cache):
         if not self.layer_caches:
             return MemoryBreakdown(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
         sample = next(iter(self.layer_caches.values()))
-        k_pay = v_pay = k_sc = v_sc = sink_b = loc_b = meta_b = bf16_b = 0
+        k_pay = v_pay = k_sc = v_sc = sink_b = loc_b = pre_b = meta_b = bf16_b = 0
         for lc in self.layer_caches.values():
             mb = lc.measure_allocated_memory(include_shared_assets=False)
             k_pay += mb.k_payload_bytes
@@ -858,6 +886,7 @@ class BaselineHFCache(Cache):
             v_sc += mb.v_scale_bytes
             sink_b += mb.sink_bytes
             loc_b += mb.local_bytes
+            pre_b += mb.precond_bytes
             meta_b += mb.metadata_bytes
             bf16_b += mb.bf16_total_bytes
         shared_b = sample.assets.runtime_asset_bytes(self.baseline_config.method)
@@ -873,7 +902,7 @@ class BaselineHFCache(Cache):
             v_scale_bytes=v_sc,
             sink_bytes=sink_b,
             local_bytes=loc_b,
-            precond_bytes=0,
+            precond_bytes=pre_b,
             shared_asset_bytes=shared_b,
             metadata_bytes=meta_b,
             bf16_total_bytes=bf16_b,
