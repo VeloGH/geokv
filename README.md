@@ -153,12 +153,12 @@ python benchmarks/eval_real_llm.py --model Qwen/Qwen2.5-1.5B-Instruct \
   --niah-lengths 4096,16384,32768 --e2e-configs 1x4096,1x16384,1x32768,4x8192,8x4096,8x16384 \
   --resume --out benchmarks/results/llm_eval_qwen25_15b_rtx3060.json
 
-# 4. Automated Colab L4 / A100 / G4 matched-hardware 7B/8B benchmark suite
-colab-gpu job --gpu L4,A100,G4 --script benchmarks/colab_run_gpu_suite.py \
+# 4. Automated Colab A100 / L4 / G4 matched-hardware 7B/8B benchmark suite
+colab-gpu job --gpu A100,L4,G4 --script benchmarks/colab_run_gpu_suite.py \
   --upload geokv:/content/work/geokv --upload tests:/content/work/tests --upload benchmarks:/content/work/benchmarks \
-  --install datasets --install pytest --env COLAB_TAG=colab --env COLAB_MODEL=Qwen/Qwen2.5-7B-Instruct \
-  --download /content/work/benchmarks/results/kernel_bench_colab.json:benchmarks/results/kernel_bench_colab.json \
-  --download /content/work/benchmarks/results/llm_eval_qwen25_7b_instruct_colab.json:benchmarks/results/llm_eval_qwen25_7b_instruct_colab.json
+  --install datasets --install pytest --install accelerate --env COLAB_MODEL=Qwen/Qwen2.5-7B-Instruct \
+  --download /content/work/benchmarks/results/kernel_bench_latest.json:benchmarks/results/kernel_bench_cloud.json \
+  --download /content/work/benchmarks/results/llm_eval_latest.json:benchmarks/results/llm_eval_qwen25_7b_cloud.json
 ```
 
-*Cloud GPU status: Automated `colab-gpu job` attempts against `L4`, `A100`, and `G4` returned Google Colab backend `HTTP 503` (30s upstream timeout on `/tun/m/assign`; zero active sessions left running). All Triton kernels use portable `@triton.autotune` configs and wave-optimal SM split selection ready to run unchanged on L4 (`sm_89`), A100 (`sm_80`), and G4 once Colab runtime allocation recovers.*
+*Cloud GPU status: Automated `colab-gpu job --gpu A100,L4,G4` attempts hit the known upstream `google-colab-cli` `HTTP 503` 30-second timeout on `POST /tun/m/assign` across all three accelerators (zero active sessions left running; `683.56` CCU intact). `benchmarks/colab_run_gpu_suite.py` auto-adapts NIAH/E2E presets to A100 (40/80 GB), G4, or L4 (24 GB) VRAM and writes stable `*_latest.json` receipts ready to run either via `colab-gpu` once `/tun/m/assign` (or Colab Public API `colaboratory.googleapis.com`) is enabled, or directly in a browser Colab A100/L4 notebook.*

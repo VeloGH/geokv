@@ -178,7 +178,10 @@ def eval_wikitext_ppl(
     for off, pre, ev in windows:
         seq = wiki_ids[:, off : off + pre + ev].to(device)
         pre_ids, ev_ids = seq[:, :pre], seq[:, pre:]
-        out = model(pre_ids, use_cache=True)
+        try:
+            out = model(pre_ids, use_cache=True, logits_to_keep=1)
+        except TypeError:
+            out = model(pre_ids, use_cache=True)
         pkv = out.past_key_values
         lgs = [out.logits[:, -1:, :].float()]
         if ev > 1:
@@ -219,7 +222,10 @@ def eval_wikitext_ppl(
             pre_ids, ev_ids = seq[:, :pre], seq[:, pre:]
             with geokv_patched(model):
                 cache = GeoKVHFCache(cfg, num_layers=num_layers, expected_total_len=pre + ev)
-                out = model(pre_ids, past_key_values=cache, use_cache=True)
+                try:
+                    out = model(pre_ids, past_key_values=cache, use_cache=True, logits_to_keep=1)
+                except TypeError:
+                    out = model(pre_ids, past_key_values=cache, use_cache=True)
                 lgs = [out.logits[:, -1:, :].float()]
                 for i in range(ev - 1):
                     o = model(ev_ids[:, i : i + 1], past_key_values=cache, use_cache=True)
@@ -270,7 +276,10 @@ def eval_wikitext_ppl(
                 pre_ids, ev_ids = seq[:, :pre], seq[:, pre:]
                 with baseline_patched(model):
                     bcache = BaselineHFCache(bcfg, num_layers=num_layers)
-                    out = model(pre_ids, past_key_values=bcache, use_cache=True)
+                    try:
+                        out = model(pre_ids, past_key_values=bcache, use_cache=True, logits_to_keep=1)
+                    except TypeError:
+                        out = model(pre_ids, past_key_values=bcache, use_cache=True)
                     lgs = [out.logits[:, -1:, :].float()]
                     # Flush-boundary-exact evaluation: between flushes the quantized/local
                     # partition is invariant across queries, so causal SDPA over non-flushing
@@ -647,6 +656,7 @@ def eval_e2e_generate(
     KV-cache savings!
     """
     device = next(model.parameters()).device
+    vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024**3)
     num_layers = model.config.num_hidden_layers
     h_kv = model.config.num_key_value_heads
     d = model.config.hidden_size // model.config.num_attention_heads
@@ -670,6 +680,7 @@ def eval_e2e_generate(
         bcfg: Optional[BaselineConfig] = None,
     ) -> Dict[str, Any]:
         b, l_seq = inp.shape
+        pre_chunk = 2048 if (vram_gb < 30.0 or (b * l_seq) > 16384) else 4096
         gc.collect()
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(device)
@@ -683,7 +694,7 @@ def eval_e2e_generate(
                 torch.cuda.synchronize()
                 t_wall0 = time.perf_counter()
                 if use_chunked_pre:
-                    _ = _prefill_chunked(model, inp[:, :-1], pkv, chunk_size=4096)
+                    _ = _prefill_chunked(model, inp[:, :-1], pkv, chunk_size=pre_chunk)
                     # Pass full attention_mask & last token to real model.generate()
                     attn_m = torch.ones((b, l_seq), device=device, dtype=torch.long)
                     _ = model.generate(
@@ -721,7 +732,7 @@ def eval_e2e_generate(
                     torch.cuda.synchronize()
                     t_wall0 = time.perf_counter()
                     if use_chunked_pre:
-                        _ = _prefill_chunked(model, inp[:, :-1], bcache, chunk_size=4096)
+                        _ = _prefill_chunked(model, inp[:, :-1], bcache, chunk_size=pre_chunk)
                         attn_m = torch.ones((b, l_seq), device=device, dtype=torch.long)
                         _ = model.generate(
                             inp,
@@ -760,7 +771,7 @@ def eval_e2e_generate(
                     torch.cuda.synchronize()
                     t_wall0 = time.perf_counter()
                     if use_chunked_pre:
-                        _ = _prefill_chunked(model, inp[:, :-1], cache, chunk_size=4096)
+                        _ = _prefill_chunked(model, inp[:, :-1], cache, chunk_size=pre_chunk)
                         attn_m = torch.ones((b, l_seq), device=device, dtype=torch.long)
                         _ = model.generate(
                             inp,
@@ -821,10 +832,10 @@ def eval_e2e_generate(
         # Use bounded chunked prefill whenever prompt tokens > 2048 so lm_head logits never dominate peak VRAM
         use_chunked = (b * l_seq) > 2048
 
-        # Check BF16 safety margin to avoid WDDM hang before OOM
+        # Check BF16 safety margin to avoid OOM/WDDM hang before prefill activations
         free_b, _ = torch.cuda.mem_get_info()
         bf16_kv_est = 2 * num_layers * b * h_kv * (l_seq + gen_tokens) * d * 2
-        if bf16_kv_est < int(free_b * 0.80):
+        if bf16_kv_est < int(free_b * 0.65):
             bf16_res = _run_generate_case(inp, use_chunked, "bf16")
         else:
             bf16_res = {"oom": True, "estimated_kv_mb": round(bf16_kv_est / (1024**2), 1)}
@@ -942,9 +953,24 @@ def main() -> None:
     if tok.pad_token_id is None:
         tok.pad_token = tok.eos_token
 
+    sections = {s.strip().lower() for s in args.sections.split(",") if s.strip()}
+    ppl_codecs = tuple(c.strip() for c in args.codecs.split(",") if c.strip())
+    niah_codecs = tuple(c.strip() for c in args.niah_codecs.split(",") if c.strip())
+    niah_lens = [int(x) for x in args.niah_lengths.split(",") if x.strip()]
+    e2e_spec = args.e2e_lengths if args.e2e_lengths else args.e2e_configs
+    e2e_cfgs = _parse_e2e_configs(e2e_spec)
+    include_baselines = not args.no_baselines
+
+    max_req_len = max(
+        max(niah_lens, default=0) + 32 if "niah" in sections else 0,
+        max((l_s for _, l_s in e2e_cfgs), default=0) + args.e2e_gen_tokens if "e2e" in sections else 0,
+        args.prefill_ppl + 256 if "ppl" in sections else 0,
+    )
+
     config = transformers.AutoConfig.from_pretrained(args.model, local_files_only=args.offline)
-    if args.enable_yarn_factor > 1.0:
-        orig_max = int(getattr(config, "max_position_embeddings", 32768))
+    orig_max = int(getattr(config, "max_position_embeddings", 32768))
+    yarn_applied: Optional[float] = None
+    if args.enable_yarn_factor > 1.0 and max_req_len > orig_max:
         existing_rp = getattr(config, "rope_parameters", None) or getattr(config, "rope_scaling", None) or {}
         rope_theta = getattr(config, "rope_theta", None)
         if rope_theta is None and isinstance(existing_rp, dict):
@@ -960,6 +986,7 @@ def main() -> None:
         if hasattr(config, "rope_parameters"):
             config.rope_parameters = dict(yarn_cfg)
         config.max_position_embeddings = int(orig_max * args.enable_yarn_factor)
+        yarn_applied = float(args.enable_yarn_factor)
 
     load_kwargs: Dict[str, Any] = {
         "config": config,
@@ -978,14 +1005,6 @@ def main() -> None:
     wiki_text = "\n\n".join(x for x in ds["text"] if x.strip())
     wiki_ids = tok(wiki_text, return_tensors="pt").input_ids
 
-    sections = {s.strip().lower() for s in args.sections.split(",") if s.strip()}
-    ppl_codecs = tuple(c.strip() for c in args.codecs.split(",") if c.strip())
-    niah_codecs = tuple(c.strip() for c in args.niah_codecs.split(",") if c.strip())
-    niah_lens = [int(x) for x in args.niah_lengths.split(",") if x.strip()]
-    e2e_spec = args.e2e_lengths if args.e2e_lengths else args.e2e_configs
-    e2e_cfgs = _parse_e2e_configs(e2e_spec)
-    include_baselines = not args.no_baselines
-
     out_path = pathlib.Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     report: Dict[str, Any] = {}
@@ -1002,7 +1021,7 @@ def main() -> None:
         "num_key_value_heads": model.config.num_key_value_heads,
         "head_dim": model.config.hidden_size // model.config.num_attention_heads,
         "max_position_embeddings": model.config.max_position_embeddings,
-        "yarn_factor": args.enable_yarn_factor if args.enable_yarn_factor > 1.0 else None,
+        "yarn_factor": yarn_applied,
     })
 
     def _save_report() -> None:
