@@ -22,8 +22,11 @@ class UniversalCodebooks:
 
     def total_runtime_bytes_fp16(self, codec: str) -> int:
         """Exact GPU runtime codebook bytes stored in FP16 for a given codec."""
+        if codec == "bm":
+            # K uses 1-instr IEEE-754 uniform bit-or (0 LUT); V uses 2 FP16 LM2 register constants (4 B)
+            return self.lm1d_2b.size * 2
         if codec == "bp":
-            # 2 + 4 = 6 FP16 scalars (or register constants; count honestly as 12 bytes)
+            # 2 + 4 = 6 FP16 scalars (register constants; count honestly as 12 bytes)
             return (self.lm1d_3b.size + self.lm1d_2b.size) * 2
         if codec == "vq":
             # K: sfvq4_256 (256*4*2 = 2048 B) + V: sfvq4_16 (16*4*2 = 128 B)

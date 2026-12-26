@@ -92,9 +92,11 @@ def test_cauchy_schwarz_and_matrix_geom_strictly_beat_isotropic() -> None:
     assert v_geom < 0.75 * v_iso, f"Expected >1.3x V reduction, got {v_iso / v_geom:.2f}x"
 
 
-@pytest.mark.parametrize("codec", ["vq", "vq8", "bp", "vq_2b"])
+@pytest.mark.parametrize("codec", ["bm", "bp", "vq", "vq8", "vq_2b"])
 def test_secant_scale_exact_parallel_inner_product(codec: str) -> None:
-    """Verify deterministic identity: <k_rot, beta_secant * u_hat> == ||k_rot||^2."""
+    """Verify Dual-Secant deterministic identity: <x, beta_secant * u_hat> == ||x||^2 for BOTH K and V."""
+    from geokv.reference import decode_v_unit_np, encode_v_np
+
     rng = np.random.default_rng(77)
     n, d = 256, 128
     r = haar_orthogonal_matrix(d, seed=2026)
@@ -103,12 +105,17 @@ def test_secant_scale_exact_parallel_inner_product(codec: str) -> None:
     pa, pb, beta = encode_k_np(x, codec, scale_mode="secant", quantize_scale_fp16=False)
     u_hat = decode_k_unit_np(pa, pb, codec)
     k_hat = u_hat * beta[:, None]
-
-    # Exact deterministic parallel inner product: <x_i, k_hat_i> == ||x_i||^2
     ip = np.sum(x * k_hat, axis=1)
     x2 = np.sum(x * x, axis=1)
     rel_err = np.max(np.abs(ip - x2) / x2)
-    assert rel_err < 1e-12, f"codec={codec} secant parallel error {rel_err}"
+    assert rel_err < 1e-12, f"codec={codec} K secant parallel error {rel_err}"
+
+    va, vb, vbeta = encode_v_np(x, codec, scale_mode="secant", quantize_scale_fp16=False)
+    vu_hat = decode_v_unit_np(va, vb, codec)
+    v_hat = vu_hat * vbeta[:, None]
+    vip = np.sum(x * v_hat, axis=1)
+    vrel_err = np.max(np.abs(vip - x2) / x2)
+    assert vrel_err < 1e-12, f"codec={codec} V secant parallel error {vrel_err}"
 
 
 def test_degenerate_inputs_are_nan_free() -> None:

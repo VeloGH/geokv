@@ -146,7 +146,10 @@ def compute_analytical_memory(
     rem = max(0, seq_len - n_sinks)
 
     max_local_cap = config.local_window + config.flush_block - 1 if config.local_window > 0 else 0
-    if rem <= max_local_cap:
+    if config.local_window == 0:
+        n_quant_used = rem
+        n_local_used = 0
+    elif rem <= max_local_cap:
         n_local_used = rem
         n_quant_used = 0
     else:
@@ -215,17 +218,24 @@ def compute_numpy_oracle_memory(oracle_cache: Any) -> MemoryBreakdown:
 
 
 def measure_torch_tensor_bytes(tensors: Dict[str, Any]) -> Dict[str, int]:
-    """Measure exact GPU/CPU memory bytes of a dict of PyTorch tensors, deduplicating shared storage."""
-    seen_ptrs: set[tuple[int, int]] = set()
+    """Measure exact allocated GPU/CPU storage bytes of a dict of PyTorch tensors.
+
+    Deduplicates strictly by underlying `untyped_storage().data_ptr()` and charges the full
+    allocated storage size `untyped_storage().nbytes()` once to the first tensor referencing
+    that storage. This prevents both double-counting overlapping views and under-counting
+    disjoint slices of a shared allocation.
+    """
+    seen_storages: set[int] = set()
     out: Dict[str, int] = {}
     for name, t in tensors.items():
         if t is None:
             out[name] = 0
             continue
-        key = (int(t.untyped_storage().data_ptr()), int(t.numel() * t.element_size()))
-        if key in seen_ptrs:
+        storage = t.untyped_storage()
+        ptr = int(storage.data_ptr())
+        if ptr == 0 or ptr in seen_storages:
             out[name] = 0
         else:
-            seen_ptrs.add(key)
-            out[name] = int(t.numel() * t.element_size())
+            seen_storages.add(ptr)
+            out[name] = int(storage.nbytes())
     return out

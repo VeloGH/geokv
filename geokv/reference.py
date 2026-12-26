@@ -170,6 +170,28 @@ def _normalize_to_sphere(x_rot: np.ndarray) -> np.ndarray:
     return u
 
 
+# Optimal 3-bit symmetric uniform step for N(0, 1) (Lloyd-Max uniform grid {-3.5..+3.5} * delta)
+BM_K3_DELTA = 0.5860
+
+
+def pack_bits_1bit(bits: np.ndarray) -> np.ndarray:
+    """Pack binary {0, 1} values into uint8 bytes along last dim: (..., D) -> (..., D // 8)."""
+    b = (np.asarray(bits) != 0).astype(np.uint8)
+    d = b.shape[-1]
+    if d % 8 != 0:
+        raise ValueError(f"Last dim must be divisible by 8, got {d}")
+    grp = b.reshape(*b.shape[:-1], d // 8, 8)
+    shifts = np.arange(8, dtype=np.uint8)
+    return np.ascontiguousarray(np.sum(grp << shifts, axis=-1, dtype=np.uint8))
+
+
+def unpack_bits_1bit(packed: np.ndarray) -> np.ndarray:
+    """Unpack uint8 bytes -> binary {0, 1} uint8 array: (..., D // 8) -> (..., D)."""
+    p = np.asarray(packed, dtype=np.uint8)
+    shifts = np.arange(8, dtype=np.uint8)
+    return np.ascontiguousarray(((p[..., None] >> shifts) & np.uint8(1)).reshape(*p.shape[:-1], p.shape[-1] * 8))
+
+
 def encode_k_np(
     k_rot: np.ndarray,
     codec: str,
@@ -182,6 +204,15 @@ def encode_k_np(
     x = np.asarray(k_rot, dtype=np.float64)
     n, d = x.shape
     u = _normalize_to_sphere(x)
+
+    if codec == "bm":
+        # K = 3-bit BitMagic symmetric uniform: q_int in {0..7}, u_hat = q_int - 3.5
+        q_int = np.clip(np.floor(u / BM_K3_DELTA) + 4.0, 0.0, 7.0).astype(np.uint8)
+        k_lo2 = pack_2bit_indices(q_int & np.uint8(3))
+        k_hi1 = pack_bits_1bit((q_int >> np.uint8(2)) & np.uint8(1))
+        u_hat = decode_k_unit_np(k_lo2, k_hi1, codec, cb)
+        beta = compute_token_scale(x, u_hat, scale_mode, quantize_fp16=quantize_scale_fp16)
+        return k_lo2, k_hi1, beta
 
     if codec in ("vq", "vq8"):
         # K = SF-VQ4-256: shape uint8 (N, D//4) + sign uint8 (N, D//8)
@@ -231,6 +262,12 @@ def decode_k_unit_np(
 ) -> np.ndarray:
     """Unpack K payload -> unit-scale rotated vectors (N, D) in float64."""
     cb = load_codebooks() if cb is None else cb
+    if codec == "bm":
+        assert payload_b is not None
+        lo2 = unpack_2bit_indices(payload_a)
+        hi1 = unpack_bits_1bit(payload_b)
+        q_int = (lo2 | (hi1 << np.uint8(2))).astype(np.float64)
+        return q_int - 3.5
     if codec in ("vq", "vq8"):
         assert payload_b is not None
         mags = cb.sfvq4_256[payload_a].reshape(payload_a.shape[0], -1)
@@ -283,8 +320,8 @@ def encode_v_np(
         beta = compute_token_scale(x, u_hat, scale_mode, quantize_fp16=quantize_scale_fp16)
         return v_shape, v_sign, beta
 
-    if codec == "bp":
-        # V = 2-bit Lloyd-Max: 4 values per byte, each 2-bit slot = (sign << 1) | mag_bit
+    if codec in ("bp", "bm"):
+        # V = 2-bit exact Gaussian Lloyd-Max: 4 values per byte, each 2-bit slot = (sign << 1) | mag_bit
         c2 = cb.lm1d_2b  # (2,)
         t0 = 0.5 * (c2[0] + c2[1])
         mag_bit = (np.abs(u) >= t0).astype(np.uint8)
@@ -313,7 +350,7 @@ def decode_v_unit_np(
         mags = cb.sfvq8_256[payload_a].reshape(payload_a.shape[0], -1)
         signs = unpack_signs_1bit(payload_b)
         return mags * signs
-    if codec == "bp":
+    if codec in ("bp", "bm"):
         code2 = unpack_2bit_indices(payload_a)
         mag_bit = code2 & np.uint8(1)
         sign_bit = (code2 >> np.uint8(1)) & np.uint8(1)
@@ -403,10 +440,11 @@ class GeoKVOracleHeadNP:
         # 3. Flush multiples of flush_block whenever local exceeds local_window + flush_block - 1
         max_local = self.config.local_window + self.config.flush_block - 1 if self.config.local_window > 0 else 0
         if self.local_k.shape[0] > max_local:
-            overflow = self.local_k.shape[0] - self.config.local_window
-            n_flush = (overflow // self.config.flush_block) * self.config.flush_block
-            if n_flush == 0 and self.config.local_window == 0:
+            if self.config.local_window == 0:
                 n_flush = self.local_k.shape[0]
+            else:
+                overflow = self.local_k.shape[0] - self.config.local_window
+                n_flush = (overflow // self.config.flush_block) * self.config.flush_block
             if n_flush > 0:
                 if self.transform is None:
                     # Fit transform on all available non-sink tokens (excluding anomalous sinks!)

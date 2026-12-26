@@ -5,31 +5,40 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-CodecName = Literal["vq", "vq8", "bp", "vq_2b"]
+CodecName = Literal["bm", "bp", "vq", "vq8", "vq_2b"]
 PrecondMode = Literal["none", "diag_kv", "diag_qkv", "geom_kv", "geom_qkv"]
 ScaleMode = Literal["secant", "mse", "norm"]
 
 
 @dataclass(frozen=True)
 class GeoKVConfig:
-    """Configuration for GeoKV compression and fused decode.
+    """Configuration for GeoKV compression and fused 3-kernel Triton decode.
 
-    Default configuration (`codec="vq"`, `sink_size=4`, `local_window=64`,
-    `flush_block=32`) uses:
-      - Keys  : SF-VQ4-256 (3.00 bits/elem payload + 0.125 bits/elem FP16 scale)
-      - Values: SF-VQ4-16  (2.00 bits/elem payload + 0.125 bits/elem FP16 scale)
+    Default configuration (`codec="bm"`, `precond_mode="none"`, `center_k=True`,
+    `center_v=True`, `k_scale_mode="secant"`, `v_scale_mode="secant"`,
+    `sink_size=4`, `local_window=64`, `flush_block=32`) uses:
+      - Exact shift-invariant per-head centering (mu_k, mu_v) + Mezzadri Haar rotation
+      - Dual-Secant unbiased-projection scaling (beta = ||x||^2 / <x, u_hat>) on BOTH K and V
+      - Keys  : 3-bit BitMagic symmetric uniform (3.00 b/e payload + 0.125 b/e FP16 scale)
+      - Values: 2-bit exact Gaussian Lloyd-Max   (2.00 b/e payload + 0.125 b/e FP16 scale)
       - Asymptotic quantized rate = 2.625 bits/elem (6.095x vs BF16)
-      - True total rate at 32K (including sinks, local buffer, preconditioner,
-        rotation matrix, and codebooks) = ~2.66-2.72 bits/elem (< 3.0 bits/elem).
+      - True total rate at 32K (including sinks, local buffer, centering, rotation,
+        shared scratch, and metadata) = ~2.66 bits/elem (6.0x vs BF16, strictly < 3.0 b/e).
+
+    Alternative codecs:
+      - `"bp"`   : Zero-LUT 32-bit shift-table exact Gaussian Lloyd-Max (3b K / 2b V = 2.625 b/e)
+      - `"vq"`   : Spherical 4D vector quantization SF-VQ4-256 K / SF-VQ4-16 V (2.625 b/e)
+      - `"vq8"`  : SF-VQ4-256 K / 8D SF-VQ8-256 V (2.625 b/e)
+      - `"vq_2b"`: Extreme 2-bit K & V SF-VQ4-16 (2.125 b/e, ~7.4x vs BF16)
     """
 
-    codec: CodecName = "vq"
-    precond_mode: PrecondMode = "geom_kv"
-    auto_precond_min_len: int = 8192
+    codec: CodecName = "bm"
+    precond_mode: PrecondMode = "none"
+    auto_precond_min_len: int = 16384
     center_k: bool = True
     center_v: bool = True
     k_scale_mode: ScaleMode = "secant"
-    v_scale_mode: ScaleMode = "mse"
+    v_scale_mode: ScaleMode = "secant"
     sink_size: int = 4
     local_window: int = 64
     flush_block: int = 32
@@ -39,7 +48,7 @@ class GeoKVConfig:
     unquantized_dtype_bytes: int = 2  # BF16 = 2 bytes
 
     def __post_init__(self) -> None:
-        if self.codec not in ("vq", "vq8", "bp", "vq_2b"):
+        if self.codec not in ("bm", "bp", "vq", "vq8", "vq_2b"):
             raise ValueError(f"Unsupported codec: {self.codec}")
         if self.precond_mode not in ("none", "diag_kv", "diag_qkv", "geom_kv", "geom_qkv"):
             raise ValueError(f"Unsupported precond_mode: {self.precond_mode}")
@@ -67,7 +76,7 @@ class GeoKVConfig:
             raise ValueError(f"head_dim must be divisible by 8, got {head_dim}")
         if self.codec == "vq_2b":
             return head_dim // 4  # 2 bits/dim
-        # vq, vq8, bp all use 3 bits/dim for K: D//4 + D//8 bytes
+        # bm, bp, vq, vq8 all use 3 bits/dim for K: D//4 + D//8 bytes
         return (head_dim // 4) + (head_dim // 8)
 
     def v_payload_bytes_per_token(self, head_dim: int) -> int:
