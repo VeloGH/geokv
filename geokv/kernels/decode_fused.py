@@ -1,20 +1,21 @@
-"""Master 3-Kernel Fused Split-KV Triton Decode Engine for GeoKV.
+"""Master 2-Kernel Fused Split-KV Triton Decode Engine for GeoKV.
 
-Executes the ENTIRE end-to-end decode attention pass in ONLY 3 CUDA kernel launches
-with ZERO per-step intermediate allocations (using a shared, honestly accounted
-per-device scratch pool) and 1-kernel fast path when `quant_len == 0`:
+Executes the ENTIRE end-to-end decode attention pass in ONLY 2 CUDA kernel launches
+(and 1 kernel when `quant_len == 0`) with ZERO per-step intermediate allocations
+(using a shared, honestly accounted per-device scratch pool):
 
-  1. Kernel 1 (`_geokv_q_rot_prologue_kernel`):
-       Fuses optional `s_k` scaling + orthogonal rotation `q @ R_perm^T` (or folded
-       `q @ M_k_q_perm^T` in matrix-precond mode) directly into lane-grouped BF16.
-  2. Kernel 2 (`@triton.autotune` High-Occupancy Vectorized Split-KV Stage 1):
-       - `"bm"`   : BitMagic 3-bit K (`0x4100 | ...`, scalar `q_sum` fold) + IMAD
-                    exact 2-bit Lloyd-Max V (`C0 + m*DIFF ^ sign`). ZERO LUT, ZERO `tl.where`!
-       - `"bp"`   : 32-bit shift-table exact 3-bit Lloyd-Max K + IMAD exact 2-bit V. ZERO LUT!
-       - `"vq"`   : Dual-lane uint32 L1-packed SF-VQ4-256 K / SF-VQ4-16 V.
-       - `"vq_2b"`: Dual-lane uint32 L1-packed SF-VQ4-16 K & V (2.125 b/e).
-       - `"vq8"`  : SF-VQ4-256 K / 8D SF-VQ8-256 V.
-  3. Kernel 3 (`_geokv_stage2_fused_epilogue_kernel`):
+  1. Kernel 1 (`@triton.autotune` Fused Q-Prologue + Vectorized Split-KV Stage 1):
+       Fuses optional `s_k` scaling + orthogonal / matrix-precond rotation
+       `q @ R_perm^T` (or `q @ M_k_q_perm^T`) directly into 4 lane-grouped BF16
+       register tiles (zero global-memory `q_rot` roundtrip, eliminating an entire
+       kernel launch!), then streams quantized K & V through TensorCores:
+         - `"bm"`   : BitMagic 3-bit K (`0x4100 | ...`, scalar `q_sum` fold) +
+                      zero-multiply exact 2-bit Lloyd-Max V (`selp` + `xor`). ZERO LUT!
+         - `"bp"`   : 32-bit shift-table exact 3-bit Lloyd-Max K + exact 2-bit V. ZERO LUT!
+         - `"vq"`   : Dual-lane uint32 L1-packed SF-VQ4-256 K / SF-VQ4-16 V.
+         - `"vq_2b"`: Dual-lane uint32 L1-packed SF-VQ4-16 K & V (2.125 b/e).
+         - `"vq8"`  : SF-VQ4-256 K / 8D SF-VQ8-256 V.
+  2. Kernel 2 (`_geokv_stage2_fused_epilogue_kernel`):
        Fuses Split-KV LSE reduction + `<q, mu_k> * sm_scale` + inverse rotation
        `o_rot @ R_perm` (or `M_v_out_perm^T`) + `s_v` + `mu_v` + exact BF16
        attention over contiguous `[sinks | local]` + exact `sigmoid(lse_q - lse_u)`
@@ -22,7 +23,7 @@ per-device scratch pool) and 1-kernel fast path when `quant_len == 0`:
 
 Supports arbitrary GQA ratios (G=1, 4, 6, 7, 8, ...), arbitrary head_dim % 8 == 0
 (including non-power-of-2 D=80, 96, 160, 192), and variable-length / left-padded
-batched decoding via optional per-batch bounds.
+batched decoding (including per-batch exact attention sink offsets).
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ import triton
 import triton.language as tl
 
 from ..accounting import measure_torch_tensor_bytes
+from ..quantize import canonical_device_key
 
 
 # ---------------------------------------------------------------------------
@@ -41,32 +43,29 @@ from ..accounting import measure_torch_tensor_bytes
 # ---------------------------------------------------------------------------
 
 class DeviceScratchPool:
-    """Shared per-device scratch buffers (q_rot, part_o, part_lse) grown on demand.
+    """Shared per-device scratch buffers (part_o, part_lse) grown on demand.
 
     Shared once across ALL layers of a model and counted honestly in memory accounting.
+    (Fusing Q-rotation directly into Stage 1 eliminates the `q_rot` buffer completely.)
     """
 
     _pools: Dict[str, "DeviceScratchPool"] = {}
 
     def __init__(self, device: torch.device) -> None:
         self.device = device
-        self._q_rot: Optional[torch.Tensor] = None
         self._part_o: Optional[torch.Tensor] = None
         self._part_lse: Optional[torch.Tensor] = None
 
     @classmethod
     def get(cls, device: torch.device) -> "DeviceScratchPool":
-        key = str(device)
+        key = canonical_device_key(device)
         if key not in cls._pools:
             cls._pools[key] = cls(device)
         return cls._pools[key]
 
     def get_buffers(
         self, bh: int, splits: int, g: int, d: int
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        need_q = bh * g * d
-        if self._q_rot is None or self._q_rot.numel() < need_q:
-            self._q_rot = torch.empty((need_q,), device=self.device, dtype=torch.bfloat16)
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         need_po = bh * splits * g * d
         if self._part_o is None or self._part_o.numel() < need_po:
             self._part_o = torch.empty((need_po,), device=self.device, dtype=torch.float32)
@@ -74,7 +73,6 @@ class DeviceScratchPool:
         if self._part_lse is None or self._part_lse.numel() < need_plse:
             self._part_lse = torch.empty((need_plse,), device=self.device, dtype=torch.float32)
         return (
-            self._q_rot[:need_q].view(bh, g, d),
             self._part_o[:need_po].view(bh, splits, g, d),
             self._part_lse[:need_plse].view(bh, splits, g),
         )
@@ -82,7 +80,7 @@ class DeviceScratchPool:
     def allocated_bytes(self) -> int:
         return sum(
             measure_torch_tensor_bytes(
-                {"q_rot": self._q_rot, "part_o": self._part_o, "part_lse": self._part_lse}
+                {"part_o": self._part_o, "part_lse": self._part_lse}
             ).values()
         )
 
@@ -98,7 +96,7 @@ def choose_num_splits(batch_size: int, num_kv_heads: int, l_q: int, device: torc
     """Choose Split-KV count maximizing SM wave efficiency across arbitrary GPU SM counts."""
     if l_q <= 512:
         return 1
-    dkey = str(device)
+    dkey = canonical_device_key(device)
     if dkey not in _SM_COUNT_CACHE:
         _SM_COUNT_CACHE[dkey] = torch.cuda.get_device_properties(device).multi_processor_count
     sm_count = _SM_COUNT_CACHE[dkey]
@@ -106,7 +104,6 @@ def choose_num_splits(batch_size: int, num_kv_heads: int, l_q: int, device: torc
     max_by_len = max(1, min(64, l_q // 512))
 
     if bh >= sm_count:
-        # Avoid wave-tail stalls (e.g., BH=64 on 28 SMs: splits=3 gives 192 CTAs = 98% SM util!)
         best_s = 1
         best_score = -1.0
         for s in range(1, min(8, max_by_len) + 1):
@@ -137,63 +134,63 @@ def choose_num_splits(batch_size: int, num_kv_heads: int, l_q: int, device: torc
 
 
 # ---------------------------------------------------------------------------
-# KERNEL 1: Fused Q-Scaling + Orthogonal / Matrix-Precond Rotation Prologue
+# In-Register Fused Q-Prologue Helper (eliminates separate Kernel 1 launch!)
 # ---------------------------------------------------------------------------
 
 @triton.jit
-def _geokv_q_rot_prologue_kernel(
-    Q_ptr,          # [BH, G, D] bf16
-    S_k_ptr,        # [BH, D] bf16 (if HAS_S_K)
-    Mat_ptr,        # [D, D] (shared R_perm^T) OR [BH, D, D] (M_k_q_perm^T) bf16
-    Q_rot_ptr,      # [BH, G, D] bf16
+def _load_q_rot_4lanes(
+    Q_ptr,
+    S_k_ptr,
+    Mat_ptr,
+    pid_bh,
     stride_q_bh, stride_q_g,
     stride_m_bh, stride_m_row, stride_m_col,
-    stride_qr_bh, stride_qr_g,
-    G: tl.constexpr,
-    G_PAD: tl.constexpr,
+    offs_g, mask_g,
+    offs_d4, mask_d4,
     D: tl.constexpr,
     D_PAD: tl.constexpr,
+    D4: tl.constexpr,
     HAS_S_K: tl.constexpr,
     PER_HEAD_MAT: tl.constexpr,
 ):
-    pid_bh = tl.program_id(0)
-    offs_g = tl.arange(0, G_PAD)
-    mask_g = offs_g < G
+    """Load raw Q, apply optional s_k, and rotate directly into 4 BF16 lane tiles (q0..q3)."""
     offs_d = tl.arange(0, D_PAD)
     mask_d = offs_d < D
-    mask_gd = mask_g[:, None] & mask_d[None, :]
-
-    q = tl.load(
+    q_raw = tl.load(
         Q_ptr + pid_bh * stride_q_bh + offs_g[:, None] * stride_q_g + offs_d[None, :],
-        mask=mask_gd,
+        mask=mask_g[:, None] & mask_d[None, :],
         other=0.0,
     ).to(tl.bfloat16)
 
     if HAS_S_K:
         sk = tl.load(S_k_ptr + pid_bh * D + offs_d, mask=mask_d, other=1.0).to(tl.float32)
-        q = (q.to(tl.float32) * sk[None, :]).to(tl.bfloat16)
+        q_raw = (q_raw.to(tl.float32) * sk[None, :]).to(tl.bfloat16)
 
     mat_base = Mat_ptr + (pid_bh * stride_m_bh if PER_HEAD_MAT else 0)
-    m_tile = tl.load(
-        mat_base + offs_d[:, None] * stride_m_row + offs_d[None, :] * stride_m_col,
-        mask=mask_d[:, None] & mask_d[None, :],
-        other=0.0,
-    ).to(tl.bfloat16)
+    m_mask = mask_d[:, None] & mask_d4[None, :]
 
-    q_rot = tl.dot(q, m_tile).to(tl.bfloat16)
-    tl.store(
-        Q_rot_ptr + pid_bh * stride_qr_bh + offs_g[:, None] * stride_qr_g + offs_d[None, :],
-        q_rot,
-        mask=mask_gd,
-    )
+    m0 = tl.load(mat_base + offs_d[:, None] * stride_m_row + (0 * D4 + offs_d4)[None, :] * stride_m_col,
+                 mask=m_mask, other=0.0).to(tl.bfloat16)
+    q0 = tl.dot(q_raw, m0).to(tl.bfloat16)
+    m1 = tl.load(mat_base + offs_d[:, None] * stride_m_row + (1 * D4 + offs_d4)[None, :] * stride_m_col,
+                 mask=m_mask, other=0.0).to(tl.bfloat16)
+    q1 = tl.dot(q_raw, m1).to(tl.bfloat16)
+    m2 = tl.load(mat_base + offs_d[:, None] * stride_m_row + (2 * D4 + offs_d4)[None, :] * stride_m_col,
+                 mask=m_mask, other=0.0).to(tl.bfloat16)
+    q2 = tl.dot(q_raw, m2).to(tl.bfloat16)
+    m3 = tl.load(mat_base + offs_d[:, None] * stride_m_row + (3 * D4 + offs_d4)[None, :] * stride_m_col,
+                 mask=m_mask, other=0.0).to(tl.bfloat16)
+    q3 = tl.dot(q_raw, m3).to(tl.bfloat16)
+    return q0, q1, q2, q3
 
 
 # ---------------------------------------------------------------------------
-# KERNEL 2A: BitMagic Stage 1 (3b BitMagic K + IMAD Exact 2b LM V, ZERO LUT!)
+# KERNEL 1A: Fused Q-Rot + BitMagic Stage 1 (3b BitMagic K + Exact 2b LM V, ZERO LUT!)
 # ---------------------------------------------------------------------------
 
 _BM_STAGE1_CONFIGS = [
     triton.Config({"BLOCK_N": 64}, num_warps=4, num_stages=2),
+    triton.Config({"BLOCK_N": 64}, num_warps=4, num_stages=3),
     triton.Config({"BLOCK_N": 128}, num_warps=4, num_stages=2),
     triton.Config({"BLOCK_N": 128}, num_warps=8, num_stages=2),
     triton.Config({"BLOCK_N": 256}, num_warps=4, num_stages=2),
@@ -202,16 +199,19 @@ _BM_STAGE1_CONFIGS = [
 
 
 @triton.jit
-def _dec_lm2_imad(code2, V_C0: tl.constexpr, V_DIFF: tl.constexpr):
-    """Exact 2-bit Gaussian Lloyd-Max decode in 1 IMAD + 1 XOR -> BF16 (ZERO LUT, ZERO tl.where!)."""
-    u16 = (V_C0 + (code2 & 1) * V_DIFF) ^ ((code2 & 2) << 14)
+def _dec_lm2_selp(code2, V_C0: tl.constexpr, V_C1: tl.constexpr):
+    """Zero-multiply exact 2-bit Gaussian Lloyd-Max decode (1 selp + 1 xor -> BF16)."""
+    mag = tl.where((code2 & 1) != 0, V_C1, V_C0).to(tl.uint16)
+    u16 = mag ^ ((code2 & 2) << 14)
     return u16.to(tl.bfloat16, bitcast=True)
 
 
 @triton.autotune(configs=_BM_STAGE1_CONFIGS, key=["D4_PAD", "G_PAD", "HAS_MASK"])
 @triton.jit
 def _geokv_bm_stage1_kernel(
-    Q_rot_ptr,      # [BH, G, D] bf16
+    Q_ptr,          # [BH, G, D] bf16 (raw Q!)
+    S_k_ptr,        # [BH, D] bf16 (if HAS_S_K)
+    Mat_ptr,        # [D, D] (R_perm^T) OR [BH, D, D] (M_k_q_perm^T) bf16
     K_lo2_ptr,      # [BH, L_cap, D4] u8
     K_hi1_ptr,      # [BH, L_cap, D8] u8
     K_scale_ptr,    # [BH, L_cap] fp16
@@ -222,6 +222,7 @@ def _geokv_bm_stage1_kernel(
     Part_O_ptr,     # [BH, NUM_SPLITS, G, D] fp32
     Part_LSE_ptr,   # [BH, NUM_SPLITS, G] fp32
     stride_q_bh, stride_q_g,
+    stride_m_bh, stride_m_row, stride_m_col,
     stride_km_bh, stride_km_n,
     stride_kh_bh, stride_kh_n,
     stride_ks_bh,
@@ -232,15 +233,19 @@ def _geokv_bm_stage1_kernel(
     L_q,
     sm_scale_log2,
     V_C0: tl.constexpr,
-    V_DIFF: tl.constexpr,
+    V_C1: tl.constexpr,
     H_KV: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
     G: tl.constexpr,
     G_PAD: tl.constexpr,
+    D: tl.constexpr,
+    D_PAD: tl.constexpr,
     D4: tl.constexpr,
     D4_PAD: tl.constexpr,
     D8: tl.constexpr,
     D8_PAD: tl.constexpr,
+    HAS_S_K: tl.constexpr,
+    PER_HEAD_MAT: tl.constexpr,
     HAS_MASK: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -275,11 +280,12 @@ def _geokv_bm_stage1_kernel(
         )
         return
 
-    q_base = Q_rot_ptr + pid_bh * stride_q_bh + offs_g[:, None] * stride_q_g
-    q0 = tl.load(q_base + (0 * D4 + offs_d4)[None, :], mask=m_gd4, other=0.0).to(tl.bfloat16)
-    q1 = tl.load(q_base + (1 * D4 + offs_d4)[None, :], mask=m_gd4, other=0.0).to(tl.bfloat16)
-    q2 = tl.load(q_base + (2 * D4 + offs_d4)[None, :], mask=m_gd4, other=0.0).to(tl.bfloat16)
-    q3 = tl.load(q_base + (3 * D4 + offs_d4)[None, :], mask=m_gd4, other=0.0).to(tl.bfloat16)
+    q0, q1, q2, q3 = _load_q_rot_4lanes(
+        Q_ptr, S_k_ptr, Mat_ptr, pid_bh,
+        stride_q_bh, stride_q_g, stride_m_bh, stride_m_row, stride_m_col,
+        offs_g, mask_g, offs_d4, mask_d4,
+        D=D, D_PAD=D_PAD, D4=D4, HAS_S_K=HAS_S_K, PER_HEAD_MAT=PER_HEAD_MAT,
+    )
     # Scalar affine fold: bf16(8.0 + u) - 11.5 = u - 3.5 (exact!)
     q_sum = (
         tl.sum(q0.to(tl.float32), axis=1)
@@ -340,10 +346,10 @@ def _geokv_bm_stage1_kernel(
         vs = tl.load(vs_base + offs_n, mask=mask_n, other=0.0).to(tl.float32)
         p_v = (p * vs[None, :]).to(tl.bfloat16)
 
-        acc0 += tl.dot(p_v, _dec_lm2_imad(vc & 3, V_C0, V_DIFF))
-        acc1 += tl.dot(p_v, _dec_lm2_imad((vc >> 2) & 3, V_C0, V_DIFF))
-        acc2 += tl.dot(p_v, _dec_lm2_imad((vc >> 4) & 3, V_C0, V_DIFF))
-        acc3 += tl.dot(p_v, _dec_lm2_imad((vc >> 6) & 3, V_C0, V_DIFF))
+        acc0 += tl.dot(p_v, _dec_lm2_selp(vc & 3, V_C0, V_C1))
+        acc1 += tl.dot(p_v, _dec_lm2_selp((vc >> 2) & 3, V_C0, V_C1))
+        acc2 += tl.dot(p_v, _dec_lm2_selp((vc >> 4) & 3, V_C0, V_C1))
+        acc3 += tl.dot(p_v, _dec_lm2_selp((vc >> 6) & 3, V_C0, V_C1))
 
     inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
     LN2 = 0.6931471805599453
@@ -357,7 +363,7 @@ def _geokv_bm_stage1_kernel(
 
 
 # ---------------------------------------------------------------------------
-# KERNEL 2B: Shift-LM Stage 1 (Zero-LUT 32-bit Shift-Table Exact 3b LM K + 2b LM V)
+# KERNEL 1B: Fused Q-Rot + Shift-LM Stage 1 (Zero-LUT Exact 3b LM K + 2b LM V)
 # ---------------------------------------------------------------------------
 
 @triton.jit
@@ -371,7 +377,9 @@ def _dec_lm3_shift(mag2_u32, sgn_shifted_u16, KC_LO: tl.constexpr, KC_HI: tl.con
 @triton.autotune(configs=_BM_STAGE1_CONFIGS, key=["D4_PAD", "G_PAD", "HAS_MASK"])
 @triton.jit
 def _geokv_bp_stage1_kernel(
-    Q_rot_ptr,
+    Q_ptr,
+    S_k_ptr,
+    Mat_ptr,
     K_mag_ptr,
     K_sgn_ptr,
     K_scale_ptr,
@@ -382,6 +390,7 @@ def _geokv_bp_stage1_kernel(
     Part_O_ptr,
     Part_LSE_ptr,
     stride_q_bh, stride_q_g,
+    stride_m_bh, stride_m_row, stride_m_col,
     stride_km_bh, stride_km_n,
     stride_ksg_bh, stride_ksg_n,
     stride_ks_bh,
@@ -394,15 +403,19 @@ def _geokv_bp_stage1_kernel(
     KC_LO: tl.constexpr,
     KC_HI: tl.constexpr,
     V_C0: tl.constexpr,
-    V_DIFF: tl.constexpr,
+    V_C1: tl.constexpr,
     H_KV: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
     G: tl.constexpr,
     G_PAD: tl.constexpr,
+    D: tl.constexpr,
+    D_PAD: tl.constexpr,
     D4: tl.constexpr,
     D4_PAD: tl.constexpr,
     D8: tl.constexpr,
     D8_PAD: tl.constexpr,
+    HAS_S_K: tl.constexpr,
+    PER_HEAD_MAT: tl.constexpr,
     HAS_MASK: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -437,11 +450,12 @@ def _geokv_bp_stage1_kernel(
         )
         return
 
-    q_base = Q_rot_ptr + pid_bh * stride_q_bh + offs_g[:, None] * stride_q_g
-    q0 = tl.load(q_base + (0 * D4 + offs_d4)[None, :], mask=m_gd4, other=0.0).to(tl.bfloat16)
-    q1 = tl.load(q_base + (1 * D4 + offs_d4)[None, :], mask=m_gd4, other=0.0).to(tl.bfloat16)
-    q2 = tl.load(q_base + (2 * D4 + offs_d4)[None, :], mask=m_gd4, other=0.0).to(tl.bfloat16)
-    q3 = tl.load(q_base + (3 * D4 + offs_d4)[None, :], mask=m_gd4, other=0.0).to(tl.bfloat16)
+    q0, q1, q2, q3 = _load_q_rot_4lanes(
+        Q_ptr, S_k_ptr, Mat_ptr, pid_bh,
+        stride_q_bh, stride_q_g, stride_m_bh, stride_m_row, stride_m_col,
+        offs_g, mask_g, offs_d4, mask_d4,
+        D=D, D_PAD=D_PAD, D4=D4, HAS_S_K=HAS_S_K, PER_HEAD_MAT=PER_HEAD_MAT,
+    )
 
     m_i = tl.full([G_PAD], -float("inf"), dtype=tl.float32)
     l_i = tl.zeros([G_PAD], dtype=tl.float32)
@@ -467,7 +481,6 @@ def _geokv_bp_stage1_kernel(
         s4 = tl.interleave(ksg & 0x0F, ksg >> 4).to(tl.uint16)
         ks = tl.load(ks_base + offs_n, mask=mask_n, other=0.0).to(tl.float32)
 
-        # Zero-branch sign bit shift into bit 15!
         k0 = _dec_lm3_shift(km & 3, (s4 & 1) << 15, KC_LO, KC_HI)
         qk = tl.dot(q0, tl.trans(k0))
         k1 = _dec_lm3_shift((km >> 2) & 3, (s4 & 2) << 14, KC_LO, KC_HI)
@@ -496,10 +509,10 @@ def _geokv_bp_stage1_kernel(
         vs = tl.load(vs_base + offs_n, mask=mask_n, other=0.0).to(tl.float32)
         p_v = (p * vs[None, :]).to(tl.bfloat16)
 
-        acc0 += tl.dot(p_v, _dec_lm2_imad(vc & 3, V_C0, V_DIFF))
-        acc1 += tl.dot(p_v, _dec_lm2_imad((vc >> 2) & 3, V_C0, V_DIFF))
-        acc2 += tl.dot(p_v, _dec_lm2_imad((vc >> 4) & 3, V_C0, V_DIFF))
-        acc3 += tl.dot(p_v, _dec_lm2_imad((vc >> 6) & 3, V_C0, V_DIFF))
+        acc0 += tl.dot(p_v, _dec_lm2_selp(vc & 3, V_C0, V_C1))
+        acc1 += tl.dot(p_v, _dec_lm2_selp((vc >> 2) & 3, V_C0, V_C1))
+        acc2 += tl.dot(p_v, _dec_lm2_selp((vc >> 4) & 3, V_C0, V_C1))
+        acc3 += tl.dot(p_v, _dec_lm2_selp((vc >> 6) & 3, V_C0, V_C1))
 
     inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
     LN2 = 0.6931471805599453
@@ -513,7 +526,7 @@ def _geokv_bp_stage1_kernel(
 
 
 # ---------------------------------------------------------------------------
-# KERNEL 2C: Dual-Lane u32 LUT Stage 1 (`vq` and `vq_2b`)
+# KERNEL 1C: Fused Q-Rot + Dual-Lane u32 LUT Stage 1 (`vq` and `vq_2b`)
 # ---------------------------------------------------------------------------
 
 _VQ_STAGE1_CONFIGS = [
@@ -528,7 +541,9 @@ _VQ_STAGE1_CONFIGS = [
 @triton.autotune(configs=_VQ_STAGE1_CONFIGS, key=["D4_PAD", "G_PAD", "K_IS_2BIT", "HAS_MASK"])
 @triton.jit
 def _geokv_vq_stage1_kernel(
-    Q_rot_ptr,
+    Q_ptr,
+    S_k_ptr,
+    Mat_ptr,
     K_a_ptr,
     K_b_ptr,
     K_scale_ptr,
@@ -543,6 +558,7 @@ def _geokv_vq_stage1_kernel(
     Part_O_ptr,
     Part_LSE_ptr,
     stride_q_bh, stride_q_g,
+    stride_m_bh, stride_m_row, stride_m_col,
     stride_ka_bh, stride_ka_n,
     stride_kb_bh, stride_kb_n,
     stride_ks_bh,
@@ -556,10 +572,14 @@ def _geokv_vq_stage1_kernel(
     NUM_SPLITS: tl.constexpr,
     G: tl.constexpr,
     G_PAD: tl.constexpr,
+    D: tl.constexpr,
+    D_PAD: tl.constexpr,
     D4: tl.constexpr,
     D4_PAD: tl.constexpr,
     D8: tl.constexpr,
     D8_PAD: tl.constexpr,
+    HAS_S_K: tl.constexpr,
+    PER_HEAD_MAT: tl.constexpr,
     K_IS_2BIT: tl.constexpr,
     HAS_MASK: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -595,11 +615,12 @@ def _geokv_vq_stage1_kernel(
         )
         return
 
-    q_base = Q_rot_ptr + pid_bh * stride_q_bh + offs_g[:, None] * stride_q_g
-    q0 = tl.load(q_base + (0 * D4 + offs_d4)[None, :], mask=m_gd4, other=0.0).to(tl.bfloat16)
-    q1 = tl.load(q_base + (1 * D4 + offs_d4)[None, :], mask=m_gd4, other=0.0).to(tl.bfloat16)
-    q2 = tl.load(q_base + (2 * D4 + offs_d4)[None, :], mask=m_gd4, other=0.0).to(tl.bfloat16)
-    q3 = tl.load(q_base + (3 * D4 + offs_d4)[None, :], mask=m_gd4, other=0.0).to(tl.bfloat16)
+    q0, q1, q2, q3 = _load_q_rot_4lanes(
+        Q_ptr, S_k_ptr, Mat_ptr, pid_bh,
+        stride_q_bh, stride_q_g, stride_m_bh, stride_m_row, stride_m_col,
+        offs_g, mask_g, offs_d4, mask_d4,
+        D=D, D_PAD=D_PAD, D4=D4, HAS_S_K=HAS_S_K, PER_HEAD_MAT=PER_HEAD_MAT,
+    )
 
     m_i = tl.full([G_PAD], -float("inf"), dtype=tl.float32)
     l_i = tl.zeros([G_PAD], dtype=tl.float32)
@@ -680,18 +701,20 @@ def _geokv_vq_stage1_kernel(
 
 
 # ---------------------------------------------------------------------------
-# KERNEL 2D: SF-VQ8 Stage 1 (SF-VQ4-256 K + 8D SF-VQ8-256 V!)
+# KERNEL 1D: Fused Q-Rot + SF-VQ8 Stage 1 (SF-VQ4-256 K + 8D SF-VQ8-256 V)
 # ---------------------------------------------------------------------------
 
 @triton.autotune(configs=_VQ_STAGE1_CONFIGS, key=["D4_PAD", "D8_PAD", "G_PAD", "HAS_MASK"])
 @triton.jit
 def _geokv_vq8_stage1_kernel(
-    Q_rot_ptr,
+    Q_ptr,
+    S_k_ptr,
+    Mat_ptr,
     K_a_ptr,
     K_b_ptr,
     K_scale_ptr,
-    V_a_ptr,        # [BH, L_cap, D8] u8 (8D shape idx)
-    V_b_ptr,        # [BH, L_cap, D8] u8 (8x 1-bit sign)
+    V_a_ptr,
+    V_b_ptr,
     V_scale_ptr,
     CB_K01_ptr,
     CB_K23_ptr,
@@ -704,6 +727,7 @@ def _geokv_vq8_stage1_kernel(
     Part_O_ptr,
     Part_LSE_ptr,
     stride_q_bh, stride_q_g,
+    stride_m_bh, stride_m_row, stride_m_col,
     stride_ka_bh, stride_ka_n,
     stride_kb_bh, stride_kb_n,
     stride_ks_bh,
@@ -718,11 +742,15 @@ def _geokv_vq8_stage1_kernel(
     NUM_SPLITS: tl.constexpr,
     G: tl.constexpr,
     G_PAD: tl.constexpr,
+    D: tl.constexpr,
+    D_PAD: tl.constexpr,
     D4: tl.constexpr,
     D4_PAD: tl.constexpr,
     D8: tl.constexpr,
     D8_PAD: tl.constexpr,
-    D8_DOT_PAD: tl.constexpr,  # max(16, D8_PAD) for tl.dot
+    D8_DOT_PAD: tl.constexpr,
+    HAS_S_K: tl.constexpr,
+    PER_HEAD_MAT: tl.constexpr,
     HAS_MASK: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -749,7 +777,6 @@ def _geokv_vq8_stage1_kernel(
     mask_d8 = offs_d8 < D8
     offs_d8d = tl.arange(0, D8_DOT_PAD)
     mask_d8d = offs_d8d < D8
-    m_gd4 = mask_g[:, None] & mask_d4[None, :]
 
     if split_start >= split_end:
         tl.store(
@@ -759,15 +786,15 @@ def _geokv_vq8_stage1_kernel(
         )
         return
 
-    q_base = Q_rot_ptr + pid_bh * stride_q_bh + offs_g[:, None] * stride_q_g
-    q0 = tl.load(q_base + (0 * D4 + offs_d4)[None, :], mask=m_gd4, other=0.0).to(tl.bfloat16)
-    q1 = tl.load(q_base + (1 * D4 + offs_d4)[None, :], mask=m_gd4, other=0.0).to(tl.bfloat16)
-    q2 = tl.load(q_base + (2 * D4 + offs_d4)[None, :], mask=m_gd4, other=0.0).to(tl.bfloat16)
-    q3 = tl.load(q_base + (3 * D4 + offs_d4)[None, :], mask=m_gd4, other=0.0).to(tl.bfloat16)
+    q0, q1, q2, q3 = _load_q_rot_4lanes(
+        Q_ptr, S_k_ptr, Mat_ptr, pid_bh,
+        stride_q_bh, stride_q_g, stride_m_bh, stride_m_row, stride_m_col,
+        offs_g, mask_g, offs_d4, mask_d4,
+        D=D, D_PAD=D_PAD, D4=D4, HAS_S_K=HAS_S_K, PER_HEAD_MAT=PER_HEAD_MAT,
+    )
 
     m_i = tl.full([G_PAD], -float("inf"), dtype=tl.float32)
     l_i = tl.zeros([G_PAD], dtype=tl.float32)
-    # Accumulate 8 sub-lanes of size D8_DOT_PAD (maps to lane4_perm via even/odd interleave!)
     a0e = tl.zeros([G_PAD, D8_DOT_PAD], dtype=tl.float32)
     a1e = tl.zeros([G_PAD, D8_DOT_PAD], dtype=tl.float32)
     a2e = tl.zeros([G_PAD, D8_DOT_PAD], dtype=tl.float32)
@@ -840,7 +867,6 @@ def _geokv_vq8_stage1_kernel(
     lse_nat = tl.where(l_i > 0.0, m_i * LN2 + tl.log(l_i), -float("inf"))
     tl.store(Part_LSE_ptr + pid_bh * stride_plse_bh + pid_s * stride_plse_s + offs_g, lse_nat, mask=mask_g)
 
-    # Interleave even/odd D8_DOT_PAD -> 2*D8_DOT_PAD and store into lane4_perm positions [0..D4-1]!
     offs_2d8 = tl.arange(0, 2 * D8_DOT_PAD)
     m_g2d8 = mask_g[:, None] & (offs_2d8[None, :] < D4)
     po_base = Part_O_ptr + pid_bh * stride_po_bh + pid_s * stride_po_s + offs_g[:, None] * stride_po_g
@@ -851,23 +877,24 @@ def _geokv_vq8_stage1_kernel(
 
 
 # ---------------------------------------------------------------------------
-# KERNEL 3: Fused Stage 2 Reduce + <q,mu_k> + O-Inverse-Rot + s_v/mu_v + BF16 Sinks/Local + LSE Combine!
+# KERNEL 2: Fused Stage 2 Reduce + <q,mu_k> + O-Inverse-Rot + s_v/mu_v + BF16 Sinks/Local + LSE Combine!
 # ---------------------------------------------------------------------------
 
 @triton.jit
 def _geokv_stage2_fused_epilogue_kernel(
-    Q_ptr,          # [BH, G, D] bf16
-    Part_O_ptr,     # [BH, NUM_SPLITS, G, D] fp32 (if HAS_QUANT)
-    Part_LSE_ptr,   # [BH, NUM_SPLITS, G] fp32 (if HAS_QUANT)
-    Out_mat_ptr,    # [D, D] (R_perm) OR [BH, D, D] (M_v_out_perm^T) bf16 (if HAS_QUANT)
-    Mu_k_ptr,       # [BH, D] bf16 (if HAS_MU_K)
-    S_v_ptr,        # [BH, D] bf16 (if HAS_S_V)
-    Mu_v_ptr,       # [BH, D] bf16 (if HAS_MU_V)
-    Ku_ptr,         # [BH, U_cap, D] bf16 (if HAS_UNQUANT)
-    Vu_ptr,         # [BH, U_cap, D] bf16 (if HAS_UNQUANT)
-    Pad_lens_ptr,   # [B] int32 (if HAS_MASK: tokens < pad_b are masked)
-    Valid_ends_ptr, # [B] int32 (if HAS_MASK: tokens >= valid_end_b are masked)
-    Out_ptr,        # [BH, G, D] bf16
+    Q_ptr,            # [BH, G, D] bf16
+    Part_O_ptr,       # [BH, NUM_SPLITS, G, D] fp32 (if HAS_QUANT)
+    Part_LSE_ptr,     # [BH, NUM_SPLITS, G] fp32 (if HAS_QUANT)
+    Out_mat_ptr,      # [D, D] (R_perm) OR [BH, D, D] (M_v_out_perm^T) bf16 (if HAS_QUANT)
+    Mu_k_ptr,         # [BH, D] bf16 (if HAS_MU_K)
+    S_v_ptr,          # [BH, D] bf16 (if HAS_S_V)
+    Mu_v_ptr,         # [BH, D] bf16 (if HAS_MU_V)
+    Ku_ptr,           # [BH, U_cap, D] bf16 (if HAS_UNQUANT)
+    Vu_ptr,           # [BH, U_cap, D] bf16 (if HAS_UNQUANT)
+    Pad_lens_ptr,     # [B] int32 (if HAS_MASK: tokens < pad_b are masked)
+    Valid_ends_ptr,   # [B] int32 (if HAS_MASK: tokens >= valid_end_b are masked)
+    Sink_offs_ptr,    # [B] int32 (if HAS_SINK_OFFSETS: global token index of sink slot 0)
+    Out_ptr,          # [BH, G, D] bf16
     stride_q_bh, stride_q_g,
     stride_po_bh, stride_po_s, stride_po_g,
     stride_plse_bh, stride_plse_s,
@@ -893,6 +920,7 @@ def _geokv_stage2_fused_epilogue_kernel(
     HAS_MU_V: tl.constexpr,
     HAS_UNQUANT: tl.constexpr,
     HAS_MASK: tl.constexpr,
+    HAS_SINK_OFFSETS: tl.constexpr,
 ):
     pid_bh = tl.program_id(0)
     offs_g = tl.arange(0, G_PAD)
@@ -958,9 +986,11 @@ def _geokv_stage2_fused_epilogue_kernel(
             b_idx = pid_bh // H_KV
             pad_b = tl.load(Pad_lens_ptr + b_idx)
             valid_end_b = tl.load(Valid_ends_ptr + b_idx)
+            sink_off_b = tl.load(Sink_offs_ptr + b_idx) if HAS_SINK_OFFSETS else 0
         else:
             pad_b = 0
             valid_end_b = 2147483647
+            sink_off_b = 0
 
         m_u = tl.full([G_PAD], -float("inf"), dtype=tl.float32)
         l_u = tl.zeros([G_PAD], dtype=tl.float32)
@@ -973,9 +1003,9 @@ def _geokv_stage2_fused_epilogue_kernel(
             mask_u = offs_u < L_u
             if HAS_MASK:
                 # Map unquant buffer slot u -> global token index t:
-                #   sinks (u < Sink_len): t = u
+                #   sinks (u < Sink_len): t = sink_off_b + u
                 #   local (u >= Sink_len): t = Quant_len + u
-                glob_t = tl.where(offs_u < Sink_len, offs_u, Quant_len + offs_u)
+                glob_t = tl.where(offs_u < Sink_len, sink_off_b + offs_u, Quant_len + offs_u)
                 mask_u = mask_u & (glob_t >= pad_b) & (glob_t < valid_end_b)
 
             k_t = tl.load(
@@ -994,7 +1024,6 @@ def _geokv_stage2_fused_epilogue_kernel(
 
             m_ij = tl.max(qk, axis=1)
             m_new = tl.maximum(m_u, m_ij)
-            # Guard -inf - (-inf) = NaN when an entire tile is masked out!
             m_safe = tl.where(m_new > -1e30, m_new, 0.0)
             alpha = tl.where(m_u > -1e30, tl.math.exp2(m_u - m_safe), 0.0)
             p = tl.where(qk > -1e30, tl.math.exp2(qk - m_safe[:, None]), 0.0)
@@ -1030,7 +1059,7 @@ def _geokv_stage2_fused_epilogue_kernel(
 
 
 # ---------------------------------------------------------------------------
-# Unified Python Dispatch (3 Kernel Launches End-to-End, Zero Intermediate Allocs!)
+# Unified Python Dispatch (2 Kernel Launches End-to-End, Zero Intermediate Allocs!)
 # ---------------------------------------------------------------------------
 
 def geokv_fused_decode_e2e(
@@ -1051,10 +1080,11 @@ def geokv_fused_decode_e2e(
     local_len: int,
     sm_scale: float,
     num_splits: Optional[int] = None,
-    pad_lens: Optional[torch.Tensor] = None,    # [B] int32 (optional left-pad count)
-    valid_lens: Optional[torch.Tensor] = None,  # [B] int32 (optional effective end len)
+    pad_lens: Optional[torch.Tensor] = None,      # [B] int32 (optional left-pad count)
+    valid_lens: Optional[torch.Tensor] = None,    # [B] int32 (optional effective end len)
+    sink_offsets: Optional[torch.Tensor] = None,  # [B] int32 (optional per-batch sink start idx)
 ) -> torch.Tensor:
-    """Execute complete end-to-end GeoKV decode in <= 3 kernel launches -> [B, H_kv, G, D] bf16."""
+    """Execute complete end-to-end GeoKV decode in <= 2 kernel launches -> [B, H_kv, G, D] bf16."""
     b, h_kv, g, d = q_g.shape
     bh = b * h_kv
     device = q_g.device
@@ -1072,6 +1102,7 @@ def geokv_fused_decode_e2e(
     has_unquant = l_u > 0 and unquant_k is not None and unquant_v is not None
     has_quant = quant_len > 0 and k_a is not None and v_a is not None and k_scale is not None and v_scale is not None
     has_mask = pad_lens is not None or valid_lens is not None
+    has_sink_offs = has_mask and (sink_offsets is not None)
 
     sm_scale_f = float(sm_scale)
     sm_log2 = sm_scale_f * 1.4426950408889634
@@ -1088,9 +1119,15 @@ def geokv_fused_decode_e2e(
             if valid_lens is not None
             else torch.full((b,), total_len, device=device, dtype=torch.int32)
         )
+        sink_off_t = (
+            sink_offsets.to(device=device, dtype=torch.int32).contiguous()
+            if sink_offsets is not None
+            else pad_t
+        )
     else:
-        pad_t = q_f  # dummy unused pointer
+        pad_t = q_f
         valid_t = q_f
+        sink_off_t = q_f
 
     ku_f = unquant_k.view(bh, unquant_k.shape[2], d) if has_unquant else q_f  # type: ignore[union-attr]
     vu_f = unquant_v.view(bh, unquant_v.shape[2], d) if has_unquant else q_f  # type: ignore[union-attr]
@@ -1099,7 +1136,7 @@ def geokv_fused_decode_e2e(
     if not has_quant:
         _geokv_stage2_fused_epilogue_kernel[(bh,)](
             q_f, q_f, q_f, q_f, q_f, q_f, q_f,
-            ku_f, vu_f, pad_t, valid_t, out,
+            ku_f, vu_f, pad_t, valid_t, sink_off_t, out,
             q_f.stride(0), q_f.stride(1),
             0, 0, 0, 0, 0,
             0, 0, 0,
@@ -1110,20 +1147,20 @@ def geokv_fused_decode_e2e(
             H_KV=h_kv, NUM_SPLITS=1, G=g, G_PAD=g_pad, D=d, D_PAD=d_pad, BLOCK_U=32,
             HAS_QUANT=False, PER_HEAD_OUT_MAT=False, HAS_MU_K=False, HAS_S_V=False,
             HAS_MU_V=False, HAS_UNQUANT=has_unquant, HAS_MASK=has_mask,
+            HAS_SINK_OFFSETS=has_sink_offs,
             num_warps=4,
         )
         return out.view(b, h_kv, g, d)
 
-    # Full 3-kernel fused path
+    # Full 2-kernel fused path
     assert transform is not None
     splits = choose_num_splits(b, h_kv, quant_len, device) if num_splits is None else int(num_splits)
     pool = DeviceScratchPool.get(device)
-    q_rot, part_o, part_lse = pool.get_buffers(bh, splits, g, d)
+    part_o, part_lse = pool.get_buffers(bh, splits, g, d)
 
     is_matrix = transform.mode in ("geom_kv", "geom_qkv")
     if is_matrix:
         assert transform.m_k_q_perm is not None and transform.m_v_out_perm is not None
-        # q_rot_perm = q @ m_k_q_perm^T -> transpose last two dims (0-byte view!)
         q_mat = transform.m_k_q_perm.view(bh, d, d).transpose(1, 2)
         out_mat = transform.m_v_out_perm.view(bh, d, d).transpose(1, 2)
         has_sk = False
@@ -1131,7 +1168,6 @@ def geokv_fused_decode_e2e(
         has_sv = False
         sv_f = q_f
     else:
-        # Shared R_perm^T for Q-rot and R_perm for O-inv-rot (both 0-byte views of r_perm_bf16!)
         q_mat = assets.r_perm_bf16.t()
         out_mat = assets.r_perm_bf16
         has_sk = transform.s_k is not None
@@ -1139,21 +1175,19 @@ def geokv_fused_decode_e2e(
         has_sv = transform.s_v is not None
         sv_f = transform.s_v.contiguous().view(bh, d) if has_sv else q_f
 
-    # 1. KERNEL 1: Fused Q-Prologue + Rotation
-    _geokv_q_rot_prologue_kernel[(bh,)](
-        q_f, sk_f, q_mat, q_rot,
-        q_f.stride(0), q_f.stride(1),
-        q_mat.stride(0) if is_matrix else 0,
-        q_mat.stride(1) if is_matrix else q_mat.stride(0),
-        q_mat.stride(2) if is_matrix else q_mat.stride(1),
-        q_rot.stride(0), q_rot.stride(1),
-        G=g, G_PAD=g_pad, D=d, D_PAD=d_pad, HAS_S_K=has_sk, PER_HEAD_MAT=is_matrix,
-        num_warps=4,
-    )
+    qm_s0 = q_mat.stride(0) if is_matrix else 0
+    qm_s1 = q_mat.stride(1) if is_matrix else q_mat.stride(0)
+    qm_s2 = q_mat.stride(2) if is_matrix else q_mat.stride(1)
 
     # Prepare per-batch quantized bounds if masked
     if has_mask:
-        q_starts = torch.clamp(pad_t - sink_len, min=0, max=quant_len).contiguous()
+        if has_sink_offs:
+            # Per-batch sinks live at global [sink_off_b .. sink_off_b + sink_len),
+            # so quantized tokens start AFTER those sinks: global >= max(pad_b, sink_off_b + sink_len).
+            q_first_glob = torch.maximum(pad_t, sink_off_t + sink_len)
+            q_starts = torch.clamp(q_first_glob - sink_len, min=0, max=quant_len).contiguous()
+        else:
+            q_starts = torch.clamp(pad_t - sink_len, min=0, max=quant_len).contiguous()
         q_ends = torch.clamp(valid_t - sink_len, min=0, max=quant_len).contiguous()
     else:
         q_starts = q_f
@@ -1163,14 +1197,15 @@ def geokv_fused_decode_e2e(
     ks_f = k_scale.view(bh, k_scale.shape[2])
     vs_f = v_scale.view(bh, v_scale.shape[2])
 
-    # 2. KERNEL 2: High-Occupancy Vectorized Split-KV Stage 1
+    # 1. KERNEL 1: Fused Q-Prologue + Vectorized Split-KV Stage 1
     if codec == "bm":
         assert k_b is not None
         kb_f = k_b.view(bh, k_b.shape[2], d8)
         va_f = v_a.view(bh, v_a.shape[2], d4)
         _geokv_bm_stage1_kernel[(bh, splits)](
-            q_rot, ka_f, kb_f, ks_f, va_f, vs_f, q_starts, q_ends, part_o, part_lse,
-            q_rot.stride(0), q_rot.stride(1),
+            q_f, sk_f, q_mat, ka_f, kb_f, ks_f, va_f, vs_f, q_starts, q_ends, part_o, part_lse,
+            q_f.stride(0), q_f.stride(1),
+            qm_s0, qm_s1, qm_s2,
             ka_f.stride(0), ka_f.stride(1),
             kb_f.stride(0), kb_f.stride(1),
             ks_f.stride(0),
@@ -1179,17 +1214,19 @@ def geokv_fused_decode_e2e(
             part_o.stride(0), part_o.stride(1), part_o.stride(2),
             part_lse.stride(0), part_lse.stride(1),
             quant_len, sm_log2,
-            V_C0=assets.lm2_c0_u16, V_DIFF=assets.lm2_diff_u16,
+            V_C0=assets.lm2_c0_u16, V_C1=assets.lm2_c1_u16,
             H_KV=h_kv, NUM_SPLITS=splits, G=g, G_PAD=g_pad,
-            D4=d4, D4_PAD=d4_pad, D8=d8, D8_PAD=d8_pad, HAS_MASK=has_mask,
+            D=d, D_PAD=d_pad, D4=d4, D4_PAD=d4_pad, D8=d8, D8_PAD=d8_pad,
+            HAS_S_K=has_sk, PER_HEAD_MAT=is_matrix, HAS_MASK=has_mask,
         )
     elif codec == "bp":
         assert k_b is not None
         kb_f = k_b.view(bh, k_b.shape[2], d8)
         va_f = v_a.view(bh, v_a.shape[2], d4)
         _geokv_bp_stage1_kernel[(bh, splits)](
-            q_rot, ka_f, kb_f, ks_f, va_f, vs_f, q_starts, q_ends, part_o, part_lse,
-            q_rot.stride(0), q_rot.stride(1),
+            q_f, sk_f, q_mat, ka_f, kb_f, ks_f, va_f, vs_f, q_starts, q_ends, part_o, part_lse,
+            q_f.stride(0), q_f.stride(1),
+            qm_s0, qm_s1, qm_s2,
             ka_f.stride(0), ka_f.stride(1),
             kb_f.stride(0), kb_f.stride(1),
             ks_f.stride(0),
@@ -1199,9 +1236,10 @@ def geokv_fused_decode_e2e(
             part_lse.stride(0), part_lse.stride(1),
             quant_len, sm_log2,
             KC_LO=assets.bp_kc_lo_u32, KC_HI=assets.bp_kc_hi_u32,
-            V_C0=assets.lm2_c0_u16, V_DIFF=assets.lm2_diff_u16,
+            V_C0=assets.lm2_c0_u16, V_C1=assets.lm2_c1_u16,
             H_KV=h_kv, NUM_SPLITS=splits, G=g, G_PAD=g_pad,
-            D4=d4, D4_PAD=d4_pad, D8=d8, D8_PAD=d8_pad, HAS_MASK=has_mask,
+            D=d, D_PAD=d_pad, D4=d4, D4_PAD=d4_pad, D8=d8, D8_PAD=d8_pad,
+            HAS_S_K=has_sk, PER_HEAD_MAT=is_matrix, HAS_MASK=has_mask,
         )
     elif codec in ("vq", "vq_2b"):
         tabs = assets.get_decode_tables(codec)
@@ -1209,10 +1247,11 @@ def geokv_fused_decode_e2e(
         kb_f = ka_f if (k_is_2b or k_b is None) else k_b.view(bh, k_b.shape[2], d8)
         va_f = v_a.view(bh, v_a.shape[2], d4)
         _geokv_vq_stage1_kernel[(bh, splits)](
-            q_rot, ka_f, kb_f, ks_f, va_f, vs_f,
+            q_f, sk_f, q_mat, ka_f, kb_f, ks_f, va_f, vs_f,
             tabs["k01"], tabs["k23"], tabs["v01"], tabs["v23"],
             q_starts, q_ends, part_o, part_lse,
-            q_rot.stride(0), q_rot.stride(1),
+            q_f.stride(0), q_f.stride(1),
+            qm_s0, qm_s1, qm_s2,
             ka_f.stride(0), ka_f.stride(1),
             kb_f.stride(0), kb_f.stride(1),
             ks_f.stride(0),
@@ -1222,8 +1261,8 @@ def geokv_fused_decode_e2e(
             part_lse.stride(0), part_lse.stride(1),
             quant_len, sm_log2,
             H_KV=h_kv, NUM_SPLITS=splits, G=g, G_PAD=g_pad,
-            D4=d4, D4_PAD=d4_pad, D8=d8, D8_PAD=d8_pad,
-            K_IS_2BIT=k_is_2b, HAS_MASK=has_mask,
+            D=d, D_PAD=d_pad, D4=d4, D4_PAD=d4_pad, D8=d8, D8_PAD=d8_pad,
+            HAS_S_K=has_sk, PER_HEAD_MAT=is_matrix, K_IS_2BIT=k_is_2b, HAS_MASK=has_mask,
         )
     elif codec == "vq8":
         assert k_b is not None and v_b is not None
@@ -1233,10 +1272,11 @@ def geokv_fused_decode_e2e(
         vb_f = v_b.view(bh, v_b.shape[2], d8)
         d8_dot_pad = max(16, d8_pad)
         _geokv_vq8_stage1_kernel[(bh, splits)](
-            q_rot, ka_f, kb_f, ks_f, va_f, vb_f, vs_f,
+            q_f, sk_f, q_mat, ka_f, kb_f, ks_f, va_f, vb_f, vs_f,
             tabs["k01"], tabs["k23"], tabs["v01"], tabs["v23"], tabs["v45"], tabs["v67"],
             q_starts, q_ends, part_o, part_lse,
-            q_rot.stride(0), q_rot.stride(1),
+            q_f.stride(0), q_f.stride(1),
+            qm_s0, qm_s1, qm_s2,
             ka_f.stride(0), ka_f.stride(1),
             kb_f.stride(0), kb_f.stride(1),
             ks_f.stride(0),
@@ -1247,13 +1287,13 @@ def geokv_fused_decode_e2e(
             part_lse.stride(0), part_lse.stride(1),
             quant_len, sm_log2,
             H_KV=h_kv, NUM_SPLITS=splits, G=g, G_PAD=g_pad,
-            D4=d4, D4_PAD=d4_pad, D8=d8, D8_PAD=d8_pad, D8_DOT_PAD=d8_dot_pad,
-            HAS_MASK=has_mask,
+            D=d, D_PAD=d_pad, D4=d4, D4_PAD=d4_pad, D8=d8, D8_PAD=d8_pad, D8_DOT_PAD=d8_dot_pad,
+            HAS_S_K=has_sk, PER_HEAD_MAT=is_matrix, HAS_MASK=has_mask,
         )
     else:
         raise ValueError(f"Unsupported codec: {codec}")
 
-    # 3. KERNEL 3: Fused Stage 2 Reduce + <q, mu_k> + O-Inverse-Rot + s_v/mu_v + BF16 Sink/Local + LSE Combine!
+    # 2. KERNEL 2: Fused Stage 2 Reduce + <q, mu_k> + O-Inverse-Rot + s_v/mu_v + BF16 Sink/Local + LSE Combine!
     has_muk = transform.mu_k is not None
     muk_f = transform.mu_k.contiguous().view(bh, d) if has_muk else q_f
     has_muv = transform.mu_v is not None
@@ -1261,7 +1301,7 @@ def geokv_fused_decode_e2e(
 
     _geokv_stage2_fused_epilogue_kernel[(bh,)](
         q_f, part_o, part_lse, out_mat, muk_f, sv_f, muv_f,
-        ku_f, vu_f, pad_t, valid_t, out,
+        ku_f, vu_f, pad_t, valid_t, sink_off_t, out,
         q_f.stride(0), q_f.stride(1),
         part_o.stride(0), part_o.stride(1), part_o.stride(2),
         part_lse.stride(0), part_lse.stride(1),
@@ -1275,6 +1315,7 @@ def geokv_fused_decode_e2e(
         H_KV=h_kv, NUM_SPLITS=splits, G=g, G_PAD=g_pad, D=d, D_PAD=d_pad, BLOCK_U=32,
         HAS_QUANT=True, PER_HEAD_OUT_MAT=is_matrix, HAS_MU_K=has_muk, HAS_S_V=has_sv,
         HAS_MU_V=has_muv, HAS_UNQUANT=has_unquant, HAS_MASK=has_mask,
+        HAS_SINK_OFFSETS=has_sink_offs,
         num_warps=4,
     )
     return out.view(b, h_kv, g, d)

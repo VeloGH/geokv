@@ -32,10 +32,11 @@ def parse_attention_mask_bounds(
     Returns (None, None) if all tokens are unmasked so the fast unmasked kernel runs.
     """
     if attention_mask.ndim == 4:
-        # 4D additive mask [B, 1, 1, L] (0 valid, large negative masked)
-        mask_2d = (attention_mask[:, 0, -1, :total_len] >= -1e4)
+        m = attention_mask[:, 0, -1, :total_len]
+        mask_2d = m if m.dtype == torch.bool else (m >= -1e4)
     elif attention_mask.ndim == 2:
-        mask_2d = (attention_mask[:, :total_len] != 0)
+        m = attention_mask[:, :total_len]
+        mask_2d = m if m.dtype == torch.bool else (m != 0)
     else:
         raise ValueError(f"Unsupported attention_mask ndim={attention_mask.ndim}; expected 2 or 4")
 
@@ -114,6 +115,7 @@ class GeoKVLayerCache:
             self._ensure_quant_capacity(max_quant_capacity)
 
         self.transform: Optional[LayerTransformTorch] = None
+        self._sink_offsets: Optional[torch.Tensor] = None  # [B] int32 for left-padded batches
         self.total_len = 0
 
     @property
@@ -218,8 +220,14 @@ class GeoKVLayerCache:
         v_new: torch.Tensor,
         q_ref: Optional[torch.Tensor] = None,
         expected_total_len: Optional[int] = None,
+        pad_lens: Optional[torch.Tensor] = None,
     ) -> None:
-        """Append T tokens (prefill, chunked prefill, or single-token decode) with bounded VRAM."""
+        """Append T tokens (prefill, chunked prefill, or single-token decode) with bounded VRAM.
+
+        When `pad_lens` ([B] int32 left-pad counts) is supplied on initial prefill, each batch
+        item preserves its true first `sink_size` non-pad tokens in exact BF16 and fits
+        centering/preconditioning statistics strictly over valid non-pad tokens.
+        """
         k_bf16 = k_new.to(device=self.device, dtype=torch.bfloat16)
         v_bf16 = v_new.to(device=self.device, dtype=torch.bfloat16)
         b, h_kv, t, d = k_bf16.shape
@@ -230,12 +238,40 @@ class GeoKVLayerCache:
         if expected_total_len is not None:
             self.expected_total_len = max(expected_total_len, self.expected_total_len or 0)
 
+        # Detect left-padded initial prefill so per-batch true attention sinks & clean stats are preserved
+        use_per_batch_sinks = (
+            self.total_len == 0
+            and pad_lens is not None
+            and self.sink_cap > 0
+            and t >= self.sink_cap
+            and self.unquant_k is not None
+            and self.unquant_v is not None
+        )
+        pad_t: Optional[torch.Tensor] = None
+        if pad_lens is not None:
+            pad_t = pad_lens.to(device=self.device, dtype=torch.int32).contiguous()
+
         idx = 0
         # 1. Fill exact BF16 attention sinks (slots 0..sink_cap-1)
         if self.unquant_k is not None and self.unquant_v is not None and self.sink_len < self.sink_cap:
             take = min(self.sink_cap - self.sink_len, t)
-            self.unquant_k[:, :, self.sink_len : self.sink_len + take, :] = k_bf16[:, :, :take, :]
-            self.unquant_v[:, :, self.sink_len : self.sink_len + take, :] = v_bf16[:, :, :take, :]
+            if use_per_batch_sinks and pad_t is not None and take == self.sink_cap:
+                rem_est = t - take
+                if self.config.local_window == 0:
+                    n_flush_est = rem_est
+                elif rem_est <= self.local_cap:
+                    n_flush_est = 0
+                else:
+                    n_flush_est = ((rem_est - self.config.local_window) // self.config.flush_block) * self.config.flush_block
+                sink_offs = torch.where(pad_t <= n_flush_est, pad_t, torch.zeros_like(pad_t))
+                for bi in range(b):
+                    s0 = int(sink_offs[bi].item())
+                    self.unquant_k[bi, :, :take, :] = k_bf16[bi, :, s0 : s0 + take, :]
+                    self.unquant_v[bi, :, :take, :] = v_bf16[bi, :, s0 : s0 + take, :]
+                self._sink_offsets = sink_offs
+            else:
+                self.unquant_k[:, :, self.sink_len : self.sink_len + take, :] = k_bf16[:, :, :take, :]
+                self.unquant_v[:, :, self.sink_len : self.sink_len + take, :] = v_bf16[:, :, :take, :]
             self.sink_len += take
             idx += take
 
@@ -283,8 +319,10 @@ class GeoKVLayerCache:
             m_v_enc = None
             if self.transform is None:
                 eff_len = max(self.total_len, self.expected_total_len or 0)
+                fit_offsets = pad_t if (pad_t is not None and self._sink_offsets is not None) else None
                 self.transform, m_k_enc, m_v_enc = fit_layer_transform_torch(
-                    k_cat, v_cat, self.config, self.assets, eff_len, q_ref=q_ref
+                    k_cat, v_cat, self.config, self.assets, eff_len, q_ref=q_ref,
+                    token_start_offsets=fit_offsets,
                 )
             k_flush = k_cat[:, :, :n_flush, :]
             v_flush = v_cat[:, :, :n_flush, :]
@@ -423,10 +461,130 @@ class GeoKVLayerCache:
             num_splits=num_splits,
             pad_lens=pad_lens,
             valid_lens=valid_lens,
+            sink_offsets=self._sink_offsets,
         )
 
         out = out_g.to(q_3d.dtype).view(b, h_q, d)
         return out.unsqueeze(2) if has_seq1 else out
+
+    @torch.no_grad()
+    def dequantize_all_bf16(self, chunk_tokens: int = 2048) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Reconstruct full [B, H_kv, total_len, D] BF16 (K, V) transiently (ONLY for chunked prefill q_len > 1!).
+
+        Never called during decode (`q_len == 1`), which always executes the fused Triton kernel directly.
+        """
+        b, h_kv, d = self.batch_size, self.num_kv_heads, self.head_dim
+        k_out = torch.empty((b, h_kv, self.total_len, d), device=self.device, dtype=torch.bfloat16)
+        v_out = torch.empty((b, h_kv, self.total_len, d), device=self.device, dtype=torch.bfloat16)
+        pos = 0
+        if self.sink_len > 0 and self.unquant_k is not None and self.unquant_v is not None:
+            k_out[:, :, : self.sink_len, :] = self.unquant_k[:, :, : self.sink_len, :]
+            v_out[:, :, : self.sink_len, :] = self.unquant_v[:, :, : self.sink_len, :]
+            pos += self.sink_len
+
+        if self.quant_len > 0:
+            assert self.transform is not None and self.k_a is not None and self.v_a is not None
+            assert self.k_scale is not None and self.v_scale is not None
+            tf = self.transform
+            bh = b * h_kv
+            r_f32 = self.assets.get_r_canonical_f32()
+            r_perm_f32 = self.assets.r_perm_bf16.float()
+            enc = self.assets.get_encode_tables(self.config.codec)
+            mu_k_f = tf.mu_k.reshape(bh, 1, d).float() if tf.mu_k is not None else None
+            mu_v_f = tf.mu_v.reshape(bh, 1, d).float() if tf.mu_v is not None else None
+            sk_f = tf.s_k.reshape(bh, 1, d).float() if tf.s_k is not None else None
+            sv_f = tf.s_v.reshape(bh, 1, d).float() if tf.s_v is not None else None
+            if tf.mode in ("geom_kv", "geom_qkv"):
+                assert tf.m_k_q_perm is not None and tf.m_v_out_perm is not None
+                a_k = torch.matmul(r_perm_f32.t().unsqueeze(0), tf.m_k_q_perm.reshape(bh, d, d).float()).transpose(-1, -2)
+                a_v = torch.matmul(tf.m_v_out_perm.reshape(bh, d, d).float(), r_perm_f32.unsqueeze(0))
+                rk_inv = torch.matmul(r_f32.unsqueeze(0), a_k.transpose(-1, -2))
+                rv_inv = torch.matmul(r_f32.unsqueeze(0), a_v.transpose(-1, -2))
+            else:
+                rk_inv = None
+                rv_inv = None
+
+            shifts2 = torch.tensor([0, 2, 4, 6], device=self.device, dtype=torch.uint8)
+            shifts8 = torch.arange(8, device=self.device, dtype=torch.uint8)
+            shifts4 = torch.tensor([4, 5, 6, 7], device=self.device, dtype=torch.uint8)
+            codec = self.config.codec
+            for c0 in range(0, self.quant_len, chunk_tokens):
+                c1 = min(c0 + chunk_tokens, self.quant_len)
+                cn = c1 - c0
+                ka_c = self.k_a[:, :, c0:c1, :].reshape(bh, cn, -1)
+                ks_c = self.k_scale[:, :, c0:c1].reshape(bh, cn, 1).float()
+                if codec == "bm":
+                    assert self.k_b is not None
+                    kb_c = self.k_b[:, :, c0:c1, :].reshape(bh, cn, -1)
+                    lo2 = ((ka_c.unsqueeze(-1) >> shifts2) & 3).reshape(bh, cn, d)
+                    hi1 = ((kb_c.unsqueeze(-1) >> shifts8) & 1).reshape(bh, cn, d)
+                    ku = ((lo2 | (hi1 << 2)).float() - 3.5) * ks_c
+                elif codec == "bp":
+                    assert self.k_b is not None
+                    kb_c = self.k_b[:, :, c0:c1, :].reshape(bh, cn, -1)
+                    mag_i = ((ka_c.unsqueeze(-1) >> shifts2) & 3).reshape(bh, cn, d).long()
+                    sbits = ((kb_c.unsqueeze(-1) >> shifts8) & 1).reshape(bh, cn, d)
+                    ku = torch.where(sbits != 0, -enc["lm1d_3b"][mag_i], enc["lm1d_3b"][mag_i]) * ks_c
+                elif codec in ("vq", "vq8"):
+                    assert self.k_b is not None
+                    kb_c = self.k_b[:, :, c0:c1, :].reshape(bh, cn, -1)
+                    mags = enc["cb256"][ka_c.long()].reshape(bh, cn, d)
+                    sbits = ((kb_c.unsqueeze(-1) >> shifts8) & 1).reshape(bh, cn, d)
+                    ku = torch.where(sbits != 0, -mags, mags) * ks_c
+                else:  # vq_2b
+                    mags = enc["cb16"][(ka_c & 0x0F).long()]
+                    sbits = (ka_c.unsqueeze(-1) >> shifts4) & 1
+                    ku = torch.where(sbits != 0, -mags, mags).reshape(bh, cn, d) * ks_c
+
+                va_c = self.v_a[:, :, c0:c1, :].reshape(bh, cn, -1)
+                vs_c = self.v_scale[:, :, c0:c1].reshape(bh, cn, 1).float()
+                if codec in ("bm", "bp"):
+                    code2 = ((va_c.unsqueeze(-1) >> shifts2) & 3).reshape(bh, cn, d)
+                    mags = enc["lm1d_2b"][(code2 & 1).long()]
+                    vu = torch.where((code2 & 2) != 0, -mags, mags) * vs_c
+                elif codec in ("vq", "vq_2b"):
+                    mags = enc["cb16"][(va_c & 0x0F).long()]
+                    sbits = (va_c.unsqueeze(-1) >> shifts4) & 1
+                    vu = torch.where(sbits != 0, -mags, mags).reshape(bh, cn, d) * vs_c
+                else:  # vq8
+                    assert self.v_b is not None
+                    vb_c = self.v_b[:, :, c0:c1, :].reshape(bh, cn, -1)
+                    mags = enc["cb8"][va_c.long()].reshape(bh, cn, d)
+                    sbits = ((vb_c.unsqueeze(-1) >> shifts8) & 1).reshape(bh, cn, d)
+                    vu = torch.where(sbits != 0, -mags, mags) * vs_c
+
+                if tf.mode in ("none", "diag_kv", "diag_qkv"):
+                    kr = torch.matmul(ku, r_f32)
+                    vr = torch.matmul(vu, r_f32)
+                    if sk_f is not None:
+                        kr = kr * sk_f
+                    if sv_f is not None:
+                        vr = vr * sv_f
+                else:
+                    assert rk_inv is not None and rv_inv is not None
+                    kr = torch.bmm(ku, rk_inv)
+                    vr = torch.bmm(vu, rv_inv)
+                if mu_k_f is not None:
+                    kr = kr + mu_k_f
+                if mu_v_f is not None:
+                    vr = vr + mu_v_f
+
+                k_out[:, :, pos + c0 : pos + c1, :] = kr.to(torch.bfloat16).view(b, h_kv, cn, d)
+                v_out[:, :, pos + c0 : pos + c1, :] = vr.to(torch.bfloat16).view(b, h_kv, cn, d)
+            pos += self.quant_len
+
+        if self.local_len > 0 and self.unquant_k is not None and self.unquant_v is not None:
+            loc_s = self.sink_cap
+            k_out[:, :, pos : pos + self.local_len, :] = self.unquant_k[:, :, loc_s : loc_s + self.local_len, :]
+            v_out[:, :, pos : pos + self.local_len, :] = self.unquant_v[:, :, loc_s : loc_s + self.local_len, :]
+
+        if self._sink_offsets is not None and self.sink_len > 0 and self.unquant_k is not None and self.unquant_v is not None:
+            for bi in range(b):
+                s0 = int(self._sink_offsets[bi].item())
+                if s0 > 0 and s0 + self.sink_len <= self.total_len:
+                    k_out[bi, :, s0 : s0 + self.sink_len, :] = self.unquant_k[bi, :, : self.sink_len, :]
+                    v_out[bi, :, s0 : s0 + self.sink_len, :] = self.unquant_v[bi, :, : self.sink_len, :]
+        return k_out, v_out
 
     def measure_allocated_memory(
         self,

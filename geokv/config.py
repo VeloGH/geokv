@@ -16,14 +16,15 @@ class GeoKVConfig:
 
     Default configuration (`codec="bm"`, `precond_mode="none"`, `center_k=True`,
     `center_v=True`, `k_scale_mode="secant"`, `v_scale_mode="secant"`,
-    `sink_size=4`, `local_window=64`, `flush_block=32`) uses:
+    `sink_size=4`, `local_window=32`, `flush_block=16`) uses:
       - Exact shift-invariant per-head centering (mu_k, mu_v) + Mezzadri Haar rotation
       - Dual-Secant unbiased-projection scaling (beta = ||x||^2 / <x, u_hat>) on BOTH K and V
       - Keys  : 3-bit BitMagic symmetric uniform (3.00 b/e payload + 0.125 b/e FP16 scale)
       - Values: 2-bit exact Gaussian Lloyd-Max   (2.00 b/e payload + 0.125 b/e FP16 scale)
       - Asymptotic quantized rate = 2.625 bits/elem (6.095x vs BF16)
+      - True total rate at 4K live streaming = ~2.87 bits/elem (< 3.0 b/e!)
       - True total rate at 32K (including sinks, local buffer, centering, rotation,
-        shared scratch, and metadata) = ~2.66 bits/elem (6.0x vs BF16, strictly < 3.0 b/e).
+        shared scratch, and metadata) = ~2.65 bits/elem (6.04x vs BF16, strictly < 3.0 b/e).
 
     Alternative codecs:
       - `"bp"`   : Zero-LUT 32-bit shift-table exact Gaussian Lloyd-Max (3b K / 2b V = 2.625 b/e)
@@ -40,8 +41,8 @@ class GeoKVConfig:
     k_scale_mode: ScaleMode = "secant"
     v_scale_mode: ScaleMode = "secant"
     sink_size: int = 4
-    local_window: int = 64
-    flush_block: int = 32
+    local_window: int = 32
+    flush_block: int = 16
     precond_reg: float = 0.08
     precond_clip: float = 4.0
     rotation_seed: int = 2026

@@ -29,6 +29,14 @@ def _bf16_u16(val: float) -> int:
     return int(torch.tensor([val], dtype=torch.bfloat16).view(torch.uint16).item())
 
 
+def canonical_device_key(device: torch.device) -> str:
+    """Normalize `cuda` and `cuda:0` to identical cache keys so assets/scratch are never duplicated."""
+    if device.type == "cuda":
+        idx = torch.cuda.current_device() if device.index is None else device.index
+        return f"cuda:{idx}"
+    return str(device)
+
+
 class SharedGPUAssets:
     """Per-(device, head_dim, seed) cached shared orthogonal matrix and lazy codec tables.
 
@@ -64,6 +72,7 @@ class SharedGPUAssets:
         v_c0 = _bf16_u16(cb.lm1d_2b[0])
         v_c1 = _bf16_u16(cb.lm1d_2b[1])
         self.lm2_c0_u16 = v_c0
+        self.lm2_c1_u16 = v_c1
         self.lm2_diff_u16 = (v_c1 - v_c0) & 0xFFFF
 
         # Lazily populated codec-specific GPU tensors
@@ -162,7 +171,7 @@ class SharedGPUAssets:
 
     @classmethod
     def get(cls, device: torch.device, head_dim: int, seed: int) -> "SharedGPUAssets":
-        key = (str(device), head_dim, seed)
+        key = (canonical_device_key(device), head_dim, seed)
         if key not in cls._cache:
             cls._cache[key] = cls(device, head_dim, seed)
         return cls._cache[key]
@@ -227,11 +236,14 @@ def fit_layer_transform_torch(
     total_seq_len: int,
     q_ref: Optional[torch.Tensor] = None,
     chunk_tokens: int = 2048,
+    token_start_offsets: Optional[torch.Tensor] = None,  # [B] int32: ignore tokens < offset[b] (left-pad!)
 ) -> Tuple[LayerTransformTorch, Optional[torch.Tensor], Optional[torch.Tensor]]:
     """Chunked low-VRAM fit of per-(B, H_kv) centering & preconditioning on GPU.
 
     Never materializes full-sequence FP32 copies of k_ref or v_ref (bounds peak temp
     VRAM to < ~16 MB even at L=131072 or B=16, L=32768!).
+    When `token_start_offsets` is provided (left-padded batch), masked pad tokens are
+    excluded from mean/variance/covariance estimation so statistics stay clean.
     """
     b, h_kv, n, d = k_ref.shape
     bh = b * h_kv
@@ -242,21 +254,42 @@ def fit_layer_transform_torch(
     v_flat = v_ref.reshape(bh, n, d)
     eff_chunk = max(1, min(chunk_tokens, 65536 // max(bh, 1)))
 
+    if token_start_offsets is not None:
+        starts_bh = token_start_offsets.to(device=device, dtype=torch.int64).clamp(0, n).repeat_interleave(h_kv)  # [BH]
+        counts_bh = torch.clamp(n - starts_bh, min=1).float().unsqueeze(1)  # [BH, 1]
+    else:
+        starts_bh = None
+        counts_bh = None
+
     # Pass 1: chunked mean accumulation in FP32
     mu_k = torch.zeros((bh, d), device=device, dtype=torch.float32) if config.center_k else None
     mu_v = torch.zeros((bh, d), device=device, dtype=torch.float32) if config.center_v else None
     if mu_k is not None or mu_v is not None:
         for s in range(0, n, eff_chunk):
             e = min(s + eff_chunk, n)
+            if starts_bh is not None:
+                pos = torch.arange(s, e, device=device, dtype=torch.int64).unsqueeze(0)  # [1, cn]
+                w_m = (pos >= starts_bh.unsqueeze(1)).unsqueeze(-1).float()  # [BH, cn, 1]
+                if mu_k is not None:
+                    mu_k += (k_flat[:, s:e, :].float() * w_m).sum(dim=1)
+                if mu_v is not None:
+                    mu_v += (v_flat[:, s:e, :].float() * w_m).sum(dim=1)
+            else:
+                if mu_k is not None:
+                    mu_k += k_flat[:, s:e, :].float().sum(dim=1)
+                if mu_v is not None:
+                    mu_v += v_flat[:, s:e, :].float().sum(dim=1)
+        if counts_bh is not None:
             if mu_k is not None:
-                mu_k += k_flat[:, s:e, :].float().sum(dim=1)
+                mu_k /= counts_bh
             if mu_v is not None:
-                mu_v += v_flat[:, s:e, :].float().sum(dim=1)
-        inv_n = 1.0 / float(max(n, 1))
-        if mu_k is not None:
-            mu_k *= inv_n
-        if mu_v is not None:
-            mu_v *= inv_n
+                mu_v /= counts_bh
+        else:
+            inv_n = 1.0 / float(max(n, 1))
+            if mu_k is not None:
+                mu_k *= inv_n
+            if mu_v is not None:
+                mu_v *= inv_n
 
     mu_k_bf16 = mu_k.to(torch.bfloat16).view(b, h_kv, d).contiguous() if mu_k is not None else None
     mu_v_bf16 = mu_v.to(torch.bfloat16).view(b, h_kv, d).contiguous() if mu_v is not None else None
@@ -284,11 +317,20 @@ def fit_layer_transform_torch(
                 kc = kc - mu_k.unsqueeze(1)
             if mu_v is not None:
                 vc = vc - mu_v.unsqueeze(1)
+            if starts_bh is not None:
+                pos = torch.arange(s, e, device=device, dtype=torch.int64).unsqueeze(0)
+                w_m = (pos >= starts_bh.unsqueeze(1)).unsqueeze(-1).float()
+                kc = kc * w_m
+                vc = vc * w_m
             var_k += (kc * kc).sum(dim=1)
             var_v += (vc * vc).sum(dim=1)
-        inv_n = 1.0 / float(max(n, 1))
-        var_k *= inv_n
-        var_v *= inv_n
+        if counts_bh is not None:
+            var_k /= counts_bh
+            var_v /= counts_bh
+        else:
+            inv_n = 1.0 / float(max(n, 1))
+            var_k *= inv_n
+            var_v *= inv_n
 
         mean_vk = var_k.mean(dim=-1, keepdim=True)
         var_k_reg = (1.0 - reg) * var_k + reg * mean_vk
@@ -344,11 +386,20 @@ def fit_layer_transform_torch(
             kc = kc - mu_k.unsqueeze(1)
         if mu_v is not None:
             vc = vc - mu_v.unsqueeze(1)
+        if starts_bh is not None:
+            pos = torch.arange(s, e, device=device, dtype=torch.int64).unsqueeze(0)
+            w_m = (pos >= starts_bh.unsqueeze(1)).unsqueeze(-1).float()
+            kc = kc * w_m
+            vc = vc * w_m
         sig_k += torch.bmm(kc.transpose(1, 2), kc)
         sig_v += torch.bmm(vc.transpose(1, 2), vc)
-    inv_n = 1.0 / float(max(n, 1))
-    sig_k *= inv_n
-    sig_v *= inv_n
+    if counts_bh is not None:
+        sig_k /= counts_bh.unsqueeze(-1)
+        sig_v /= counts_bh.unsqueeze(-1)
+    else:
+        inv_n = 1.0 / float(max(n, 1))
+        sig_k *= inv_n
+        sig_v *= inv_n
 
     tr_v = (sig_v.diagonal(dim1=-2, dim2=-1).sum(dim=-1) / float(d)).view(bh, 1, 1)
     sig_v_reg = (1.0 - reg) * sig_v + reg * tr_v * eye
