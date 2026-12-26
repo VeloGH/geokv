@@ -918,6 +918,7 @@ def main() -> None:
     parser.add_argument("--sections", type=str, default="ppl,niah,reasoning,e2e")
     parser.add_argument("--enable-yarn-factor", type=float, default=0.0)
     parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--resume", action="store_true", help="Merge new sections into existing --out JSON if present")
     args = parser.parse_args()
 
     warnings.filterwarnings("ignore", category=FutureWarning)
@@ -944,11 +945,20 @@ def main() -> None:
     config = transformers.AutoConfig.from_pretrained(args.model, local_files_only=args.offline)
     if args.enable_yarn_factor > 1.0:
         orig_max = int(getattr(config, "max_position_embeddings", 32768))
-        config.rope_scaling = {
+        existing_rp = getattr(config, "rope_parameters", None) or getattr(config, "rope_scaling", None) or {}
+        rope_theta = getattr(config, "rope_theta", None)
+        if rope_theta is None and isinstance(existing_rp, dict):
+            rope_theta = existing_rp.get("rope_theta", 1000000.0)
+        yarn_cfg: Dict[str, Any] = {
             "rope_type": "yarn",
             "factor": float(args.enable_yarn_factor),
             "original_max_position_embeddings": orig_max,
         }
+        if rope_theta is not None:
+            yarn_cfg["rope_theta"] = float(rope_theta)
+        config.rope_scaling = dict(yarn_cfg)
+        if hasattr(config, "rope_parameters"):
+            config.rope_parameters = dict(yarn_cfg)
         config.max_position_embeddings = int(orig_max * args.enable_yarn_factor)
 
     load_kwargs: Dict[str, Any] = {
@@ -976,7 +986,15 @@ def main() -> None:
     e2e_cfgs = _parse_e2e_configs(e2e_spec)
     include_baselines = not args.no_baselines
 
-    report: Dict[str, Any] = {
+    out_path = pathlib.Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    report: Dict[str, Any] = {}
+    if args.resume and out_path.exists():
+        try:
+            report = json.loads(out_path.read_text())
+        except Exception:
+            report = {}
+    report.update({
         "model": args.model,
         "gpu": gpu_info,
         "num_layers": model.config.num_hidden_layers,
@@ -985,7 +1003,10 @@ def main() -> None:
         "head_dim": model.config.hidden_size // model.config.num_attention_heads,
         "max_position_embeddings": model.config.max_position_embeddings,
         "yarn_factor": args.enable_yarn_factor if args.enable_yarn_factor > 1.0 else None,
-    }
+    })
+
+    def _save_report() -> None:
+        out_path.write_text(json.dumps(report, indent=2))
 
     if "ppl" in sections:
         report["wikitext2_ppl"] = eval_wikitext_ppl(
@@ -998,6 +1019,7 @@ def main() -> None:
             codecs=ppl_codecs,
             include_baselines=include_baselines,
         )
+        _save_report()
     if "niah" in sections:
         report["niah"] = eval_niah(
             model,
@@ -1007,6 +1029,7 @@ def main() -> None:
             codecs=niah_codecs,
             include_baselines=include_baselines,
         )
+        _save_report()
     if "reasoning" in sections:
         report["reasoning_and_multineedle"] = eval_reasoning_and_multineedle(
             model,
@@ -1015,6 +1038,7 @@ def main() -> None:
             codecs=niah_codecs,
             include_baselines=include_baselines,
         )
+        _save_report()
     if "e2e" in sections:
         report["e2e_model_generate"] = eval_e2e_generate(
             model,
@@ -1024,10 +1048,9 @@ def main() -> None:
             codecs=niah_codecs,
             include_baselines=include_baselines,
         )
+        _save_report()
 
-    out_path = pathlib.Path(args.out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(report, indent=2))
+    _save_report()
     print(f"Saved real-LLM evaluation report to {out_path}", flush=True)
 
     del model
