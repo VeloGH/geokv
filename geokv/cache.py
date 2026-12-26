@@ -1,5 +1,5 @@
 """GeoKVLayerCache: Low-VRAM chunked GPU streaming KV-cache with unified contiguous
-[sinks|local] buffer, 3-kernel fused Triton decode, batched masking, and strict
+[sinks|local] buffer, 2-kernel fused Triton decode, batched masking, and strict
 zero-omission byte accounting.
 """
 
@@ -55,7 +55,7 @@ def parse_attention_mask_bounds(
 
 class GeoKVLayerCache:
     """Single-layer GPU GeoKV cache with unified contiguous BF16 [sinks|local] buffer
-    and 3-kernel fused Split-KV Triton decode (1 kernel when `quant_len == 0`).
+    and 2-kernel fused Split-KV Triton decode (1 kernel when `quant_len == 0`).
     """
 
     def __init__(
@@ -421,7 +421,7 @@ class GeoKVLayerCache:
         pad_lens: Optional[torch.Tensor] = None,
         valid_lens: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Full end-to-end 3-kernel fused decode attention (1 kernel when quant_len == 0)."""
+        """Full end-to-end 2-kernel fused decode attention (1 kernel when quant_len == 0)."""
         has_seq1 = q.ndim == 4
         if has_seq1:
             assert q.shape[2] == 1

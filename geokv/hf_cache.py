@@ -7,7 +7,7 @@ Integrates GeoKV seamlessly with HuggingFace `Qwen2ForCausalLM`, `LlamaForCausal
   - Prefill (`q_len > 1`, including chunked prefill): executes exact BF16 causal
     SDPA (with automatic memory-safe Q-tiling when Flash/cuDNN is unavailable on
     long prefill) while compressing K/V into per-layer `GeoKVLayerCache`.
-  - Autoregressive decode (`q_len == 1`): dispatches DIRECTLY to GeoKV's 3-kernel
+  - Autoregressive decode (`q_len == 1`): dispatches DIRECTLY to GeoKV's 2-kernel
     fused Split-KV Triton decode (`GeoKVLayerCache.decode_attention`) — NEVER
     materializing dequantized BF16 K/V tensors during decode!
   - Full `model.generate(...)` and batched left-padded `attention_mask` support.
@@ -53,7 +53,7 @@ def _prefill_sdpa_memory_safe(
     attention_mask: Optional[torch.Tensor],
     scaling: float,
     is_causal: bool,
-    q_tile: int = 1024,
+    q_tile: int = 256,
 ) -> torch.Tensor:
     """Run exact BF16 prefill SDPA without exploding VRAM on long sequences when Flash is absent."""
     b, h_q, q_len, d = q.shape
@@ -74,7 +74,7 @@ def _prefill_sdpa_memory_safe(
                 pass
 
     # Small sequence direct path (still handling bottom-right causal when q_len < k_len!)
-    if q_len <= q_tile and (b * h_q * q_len * k_len * 4) < 512_000_000:
+    if q_len <= q_tile and (b * h_q * q_len * k_len * 4) < 256_000_000:
         if attention_mask is None and is_causal and q_len < k_len:
             past_len = k_len - q_len
             q_pos = torch.arange(past_len, past_len + q_len, device=q.device).unsqueeze(1)
@@ -90,21 +90,21 @@ def _prefill_sdpa_memory_safe(
 
     out = torch.empty_like(q)
     past_len = k_len - q_len
-    k_exp = k.repeat_interleave(g, dim=1) if g > 1 else k
-    v_exp = v.repeat_interleave(g, dim=1) if g > 1 else v
+    # Bound per-tile score buffer strictly under ~256 MB even if MATH fallback is used
+    eff_tile = min(q_tile, max(32, 64_000_000 // max(1, b * h_q * k_len)))
 
-    for qs in range(0, q_len, q_tile):
-        qe = min(qs + q_tile, q_len)
+    for qs in range(0, q_len, eff_tile):
+        qe = min(qs + eff_tile, q_len)
         q_blk = q[:, :, qs:qe, :]
         # Tokens after past_len + qe are strictly masked in causal attention -> skip them!
         k_end = (past_len + qe) if is_causal else k_len
-        k_blk = k_exp[:, :, :k_end, :]
-        v_blk = v_exp[:, :, :k_end, :]
+        k_blk = k[:, :, :k_end, :]
+        v_blk = v[:, :, :k_end, :]
 
         if attention_mask is not None:
             m_blk = attention_mask[:, :, qs:qe, :k_end]
             out[:, :, qs:qe, :] = F.scaled_dot_product_attention(
-                q_blk, k_blk, v_blk, attn_mask=m_blk, is_causal=False, scale=scaling
+                q_blk, k_blk, v_blk, attn_mask=m_blk, is_causal=False, scale=scaling, enable_gqa=(g > 1)
             )
         elif is_causal:
             # Explicit small causal mask for tile [qs..qe) attending to [0..past_len+qe)
@@ -112,11 +112,11 @@ def _prefill_sdpa_memory_safe(
             k_pos = torch.arange(0, k_end, device=q.device).unsqueeze(0)
             cmask = k_pos <= q_pos  # bool [tile, k_end]
             out[:, :, qs:qe, :] = F.scaled_dot_product_attention(
-                q_blk, k_blk, v_blk, attn_mask=cmask, is_causal=False, scale=scaling
+                q_blk, k_blk, v_blk, attn_mask=cmask, is_causal=False, scale=scaling, enable_gqa=(g > 1)
             )
         else:
             out[:, :, qs:qe, :] = F.scaled_dot_product_attention(
-                q_blk, k_blk, v_blk, attn_mask=None, is_causal=False, scale=scaling
+                q_blk, k_blk, v_blk, attn_mask=None, is_causal=False, scale=scaling, enable_gqa=(g > 1)
             )
     return out
 

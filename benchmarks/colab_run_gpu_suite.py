@@ -18,12 +18,13 @@ if os.path.isdir(WORK_DIR):
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--tag", type=str, default="")
-    parser.add_argument("--model", type=str, default="Qwen/Qwen2.5-7B-Instruct")
-    parser.add_argument("--niah-lengths", type=str, default="4096,16384,32768")
-    parser.add_argument("--e2e-lengths", type=str, default="8192,16384,32768,65536")
-    parser.add_argument("--skip-llm", action="store_true")
-    parser.add_argument("--quick-kernels", action="store_true")
+    parser.add_argument("--tag", type=str, default=os.environ.get("COLAB_TAG", ""))
+    parser.add_argument("--model", type=str, default=os.environ.get("COLAB_MODEL", "Qwen/Qwen2.5-7B-Instruct"))
+    parser.add_argument("--niah-lengths", type=str, default=os.environ.get("COLAB_NIAH_LENGTHS", "4096,16384,32768"))
+    parser.add_argument("--e2e-lengths", type=str, default=os.environ.get("COLAB_E2E_LENGTHS", "8192,16384,32768,65536"))
+    parser.add_argument("--ppl-windows", type=int, default=int(os.environ.get("COLAB_PPL_WINDOWS", "3")))
+    parser.add_argument("--skip-llm", action="store_true", default=(os.environ.get("COLAB_SKIP_LLM", "0") == "1"))
+    parser.add_argument("--quick-kernels", action="store_true", default=(os.environ.get("COLAB_QUICK_KERNELS", "0") == "1"))
     args = parser.parse_args()
 
     print("=== Environment Check ===", flush=True)
@@ -74,6 +75,7 @@ def main() -> None:
             "--model", args.model,
             "--niah-lengths", args.niah_lengths,
             "--e2e-lengths", args.e2e_lengths,
+            "--ppl-windows", str(args.ppl_windows),
             "--out", l_out,
         ])
         if rc3 != 0:

@@ -12,7 +12,7 @@ ScaleMode = Literal["secant", "mse", "norm"]
 
 @dataclass(frozen=True)
 class GeoKVConfig:
-    """Configuration for GeoKV compression and fused 3-kernel Triton decode.
+    """Configuration for GeoKV compression and fused 2-kernel Triton decode.
 
     Default configuration (`codec="bm"`, `precond_mode="none"`, `center_k=True`,
     `center_v=True`, `k_scale_mode="secant"`, `v_scale_mode="secant"`,

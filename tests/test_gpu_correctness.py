@@ -410,3 +410,87 @@ def test_gpu_allocated_memory_strictly_sub_3bit_including_live_streaming() -> No
     assert mb8_layer.true_bits_per_elem < 2.90, f"Streaming 8K+40 layer bits={mb8_layer.true_bits_per_elem:.4f} >= 2.90"
     mb8_all = cache8.measure_allocated_memory(include_shared_assets=True, include_scratch=True)
     assert mb8_all.true_bits_per_elem < 2.98, f"Streaming 8K+40 single-layer+shared bits={mb8_all.true_bits_per_elem:.4f} >= 2.98"
+
+
+def test_gpu_per_batch_left_padded_sinks_and_device_key_dedup() -> None:
+    """Verify (1) left-padded append preserves each batch item's true first `sink_size` tokens
+    in exact BF16, excludes pad tokens from `mu_k/mu_v`, and matches exact FP64 softmax to < 0.008;
+    (2) `torch.device('cuda')` and `torch.device('cuda:0')` share identical GPU assets & scratch.
+    """
+    from geokv.kernels.decode_fused import DeviceScratchPool
+    from geokv.quantize import SharedGPUAssets
+
+    assert SharedGPUAssets.get(torch.device("cuda"), 128, 2026) is SharedGPUAssets.get(torch.device("cuda:0"), 128, 2026)
+    assert DeviceScratchPool.get(torch.device("cuda")) is DeviceScratchPool.get(torch.device("cuda:0"))
+
+    device = torch.device("cuda:0")
+    rng = np.random.default_rng(202603)
+    b, h_kv, g, d, total_l = 3, 2, 4, 128, 600
+    cfg = GeoKVConfig(codec="bm", precond_mode="none", sink_size=4, local_window=32, flush_block=16)
+
+    k_np = (rng.standard_normal((b, h_kv, total_l, d)) * 1.2 + 0.7).astype(np.float32)
+    v_np = (rng.standard_normal((b, h_kv, total_l, d)) * 1.0 - 0.4).astype(np.float32)
+    q_np = rng.standard_normal((b, h_kv * g, d)).astype(np.float32)
+
+    # Batch 0: pad=0, Batch 1: pad=120 (real sinks at 120..123!), Batch 2: pad=580 (short item inside local!)
+    pads = [0, 120, 580]
+    # Poison pad tokens with huge garbage values AND inject real sink spikes at pad_b..pad_b+3!
+    for bi, p in enumerate(pads):
+        if p > 0:
+            k_np[bi, :, :p, :] = 250.0
+            v_np[bi, :, :p, :] = -250.0
+        if p + 4 <= total_l:
+            k_np[bi, :, p : p + 4, :] *= 8.0
+
+    k = torch.from_numpy(k_np).to(device, torch.bfloat16)
+    v = torch.from_numpy(v_np).to(device, torch.bfloat16)
+    q = torch.from_numpy(q_np).to(device, torch.bfloat16)
+    pad_t = torch.tensor(pads, device=device, dtype=torch.int32)
+    valid_t = torch.full((b,), total_l, device=device, dtype=torch.int32)
+
+    cache = GeoKVLayerCache(b, h_kv, d, cfg, device)
+    cache.append(k, v, pad_lens=pad_t)
+
+    # Verify Item 1's sink_k holds exact BF16 tokens 120..123 (NOT pad tokens 0..3!)
+    assert torch.equal(cache.sink_k[1, :, :4, :], k[1, :, 120:124, :])  # type: ignore[index]
+    # Verify Item 1's mu_k was NOT poisoned by the 250.0 pad tokens!
+    assert float(cache.transform.mu_k[1].abs().max()) < 5.0  # type: ignore[union-attr]
+
+    out_gpu = cache.decode_attention(q, pad_lens=pad_t, valid_lens=valid_t).float().cpu().numpy()
+    assert np.all(np.isfinite(out_gpu))
+
+    # Cross-check against exact masked FP64 softmax over the exact stored codes + exact per-batch sinks!
+    r_np = cache.assets.r_bf16.float().cpu().numpy().astype(np.float64)
+    mu_k = cache.transform.mu_k.float().cpu().numpy().astype(np.float64)  # type: ignore[union-attr]
+    mu_v = cache.transform.mu_v.float().cpu().numpy().astype(np.float64)  # type: ignore[union-attr]
+    ka = cache.k_a[:, :, : cache.quant_len].cpu().numpy()  # type: ignore[index]
+    kb = cache.k_b[:, :, : cache.quant_len].cpu().numpy()  # type: ignore[index]
+    ks = cache.k_scale[:, :, : cache.quant_len].float().cpu().numpy().astype(np.float64)  # type: ignore[index]
+    va = cache.v_a[:, :, : cache.quant_len].cpu().numpy()  # type: ignore[index]
+    vs = cache.v_scale[:, :, : cache.quant_len].float().cpu().numpy().astype(np.float64)  # type: ignore[index]
+    sk = cache.sink_k[:, :, : cache.sink_len].float().cpu().numpy().astype(np.float64)  # type: ignore[index]
+    sv = cache.sink_v[:, :, : cache.sink_len].float().cpu().numpy().astype(np.float64)  # type: ignore[index]
+    lk = cache.local_k[:, :, : cache.local_len].float().cpu().numpy().astype(np.float64)  # type: ignore[index]
+    lv = cache.local_v[:, :, : cache.local_len].float().cpu().numpy().astype(np.float64)  # type: ignore[index]
+    q_f64 = q.float().cpu().numpy().astype(np.float64)
+
+    scale = 1.0 / math.sqrt(float(d))
+    for bi, p in enumerate(pads):
+        for hi in range(h_kv):
+            ku = decode_k_unit_np(ka[bi, hi], kb[bi, hi], "bm") * ks[bi, hi, :, None]
+            vu = decode_v_unit_np(va[bi, hi], None, "bm") * vs[bi, hi, :, None]
+            kq_raw = ku @ r_np + mu_k[bi, hi]
+            vq_raw = vu @ r_np + mu_v[bi, hi]
+            if p <= cache.quant_len:
+                k_valid = np.concatenate([sk[bi, hi], kq_raw[p:], lk[bi, hi]], axis=0)
+                v_valid = np.concatenate([sv[bi, hi], vq_raw[p:], lv[bi, hi]], axis=0)
+            else:
+                loc_off = p - (cache.sink_len + cache.quant_len)
+                k_valid = lk[bi, hi, loc_off:]
+                v_valid = lv[bi, hi, loc_off:]
+            qh = q_f64[bi, hi * g : (hi + 1) * g]
+            probs, _ = _stable_softmax_lse((qh @ k_valid.T) * scale)
+            ref = probs @ v_valid
+            got = out_gpu[bi, hi * g : (hi + 1) * g]
+            rel = float(np.linalg.norm(got - ref) / max(np.linalg.norm(ref), 1e-6))
+            assert rel < 0.008, f"Left-padded sink parity failed batch={bi} pad={p}: rel={rel:.5f}"

@@ -191,7 +191,9 @@ def _load_q_rot_4lanes(
 _BM_STAGE1_CONFIGS = [
     triton.Config({"BLOCK_N": 64}, num_warps=4, num_stages=2),
     triton.Config({"BLOCK_N": 64}, num_warps=4, num_stages=3),
+    triton.Config({"BLOCK_N": 128}, num_warps=4, num_stages=1),
     triton.Config({"BLOCK_N": 128}, num_warps=4, num_stages=2),
+    triton.Config({"BLOCK_N": 128}, num_warps=4, num_stages=3),
     triton.Config({"BLOCK_N": 128}, num_warps=8, num_stages=2),
     triton.Config({"BLOCK_N": 256}, num_warps=4, num_stages=2),
     triton.Config({"BLOCK_N": 256}, num_warps=8, num_stages=2),
@@ -206,7 +208,7 @@ def _dec_lm2_selp(code2, V_C0: tl.constexpr, V_C1: tl.constexpr):
     return u16.to(tl.bfloat16, bitcast=True)
 
 
-@triton.autotune(configs=_BM_STAGE1_CONFIGS, key=["D4_PAD", "G_PAD", "HAS_MASK"])
+@triton.autotune(configs=_BM_STAGE1_CONFIGS, key=["D4_PAD", "G_PAD", "HAS_MASK", "L_BUCKET"])
 @triton.jit
 def _geokv_bm_stage1_kernel(
     Q_ptr,          # [BH, G, D] bf16 (raw Q!)
@@ -247,6 +249,7 @@ def _geokv_bm_stage1_kernel(
     HAS_S_K: tl.constexpr,
     PER_HEAD_MAT: tl.constexpr,
     HAS_MASK: tl.constexpr,
+    L_BUCKET: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
     pid_bh = tl.program_id(0)
@@ -374,7 +377,7 @@ def _dec_lm3_shift(mag2_u32, sgn_shifted_u16, KC_LO: tl.constexpr, KC_HI: tl.con
     return u16.to(tl.bfloat16, bitcast=True)
 
 
-@triton.autotune(configs=_BM_STAGE1_CONFIGS, key=["D4_PAD", "G_PAD", "HAS_MASK"])
+@triton.autotune(configs=_BM_STAGE1_CONFIGS, key=["D4_PAD", "G_PAD", "HAS_MASK", "L_BUCKET"])
 @triton.jit
 def _geokv_bp_stage1_kernel(
     Q_ptr,
@@ -417,6 +420,7 @@ def _geokv_bp_stage1_kernel(
     HAS_S_K: tl.constexpr,
     PER_HEAD_MAT: tl.constexpr,
     HAS_MASK: tl.constexpr,
+    L_BUCKET: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
     pid_bh = tl.program_id(0)
@@ -538,7 +542,7 @@ _VQ_STAGE1_CONFIGS = [
 ]
 
 
-@triton.autotune(configs=_VQ_STAGE1_CONFIGS, key=["D4_PAD", "G_PAD", "K_IS_2BIT", "HAS_MASK"])
+@triton.autotune(configs=_VQ_STAGE1_CONFIGS, key=["D4_PAD", "G_PAD", "K_IS_2BIT", "HAS_MASK", "L_BUCKET"])
 @triton.jit
 def _geokv_vq_stage1_kernel(
     Q_ptr,
@@ -582,6 +586,7 @@ def _geokv_vq_stage1_kernel(
     PER_HEAD_MAT: tl.constexpr,
     K_IS_2BIT: tl.constexpr,
     HAS_MASK: tl.constexpr,
+    L_BUCKET: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
     pid_bh = tl.program_id(0)
@@ -704,7 +709,7 @@ def _geokv_vq_stage1_kernel(
 # KERNEL 1D: Fused Q-Rot + SF-VQ8 Stage 1 (SF-VQ4-256 K + 8D SF-VQ8-256 V)
 # ---------------------------------------------------------------------------
 
-@triton.autotune(configs=_VQ_STAGE1_CONFIGS, key=["D4_PAD", "D8_PAD", "G_PAD", "HAS_MASK"])
+@triton.autotune(configs=_VQ_STAGE1_CONFIGS, key=["D4_PAD", "D8_PAD", "G_PAD", "HAS_MASK", "L_BUCKET"])
 @triton.jit
 def _geokv_vq8_stage1_kernel(
     Q_ptr,
@@ -752,6 +757,7 @@ def _geokv_vq8_stage1_kernel(
     HAS_S_K: tl.constexpr,
     PER_HEAD_MAT: tl.constexpr,
     HAS_MASK: tl.constexpr,
+    L_BUCKET: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
     pid_bh = tl.program_id(0)
@@ -1196,6 +1202,7 @@ def geokv_fused_decode_e2e(
     ka_f = k_a.view(bh, k_a.shape[2], d4)
     ks_f = k_scale.view(bh, k_scale.shape[2])
     vs_f = v_scale.view(bh, v_scale.shape[2])
+    l_bucket = 0 if quant_len < 4096 else (1 if quant_len < 24576 else 2)
 
     # 1. KERNEL 1: Fused Q-Prologue + Vectorized Split-KV Stage 1
     if codec == "bm":
@@ -1217,7 +1224,7 @@ def geokv_fused_decode_e2e(
             V_C0=assets.lm2_c0_u16, V_C1=assets.lm2_c1_u16,
             H_KV=h_kv, NUM_SPLITS=splits, G=g, G_PAD=g_pad,
             D=d, D_PAD=d_pad, D4=d4, D4_PAD=d4_pad, D8=d8, D8_PAD=d8_pad,
-            HAS_S_K=has_sk, PER_HEAD_MAT=is_matrix, HAS_MASK=has_mask,
+            HAS_S_K=has_sk, PER_HEAD_MAT=is_matrix, HAS_MASK=has_mask, L_BUCKET=l_bucket,
         )
     elif codec == "bp":
         assert k_b is not None
@@ -1239,7 +1246,7 @@ def geokv_fused_decode_e2e(
             V_C0=assets.lm2_c0_u16, V_C1=assets.lm2_c1_u16,
             H_KV=h_kv, NUM_SPLITS=splits, G=g, G_PAD=g_pad,
             D=d, D_PAD=d_pad, D4=d4, D4_PAD=d4_pad, D8=d8, D8_PAD=d8_pad,
-            HAS_S_K=has_sk, PER_HEAD_MAT=is_matrix, HAS_MASK=has_mask,
+            HAS_S_K=has_sk, PER_HEAD_MAT=is_matrix, HAS_MASK=has_mask, L_BUCKET=l_bucket,
         )
     elif codec in ("vq", "vq_2b"):
         tabs = assets.get_decode_tables(codec)
@@ -1263,6 +1270,7 @@ def geokv_fused_decode_e2e(
             H_KV=h_kv, NUM_SPLITS=splits, G=g, G_PAD=g_pad,
             D=d, D_PAD=d_pad, D4=d4, D4_PAD=d4_pad, D8=d8, D8_PAD=d8_pad,
             HAS_S_K=has_sk, PER_HEAD_MAT=is_matrix, K_IS_2BIT=k_is_2b, HAS_MASK=has_mask,
+            L_BUCKET=l_bucket,
         )
     elif codec == "vq8":
         assert k_b is not None and v_b is not None
@@ -1288,7 +1296,7 @@ def geokv_fused_decode_e2e(
             quant_len, sm_log2,
             H_KV=h_kv, NUM_SPLITS=splits, G=g, G_PAD=g_pad,
             D=d, D_PAD=d_pad, D4=d4, D4_PAD=d4_pad, D8=d8, D8_PAD=d8_pad, D8_DOT_PAD=d8_dot_pad,
-            HAS_S_K=has_sk, PER_HEAD_MAT=is_matrix, HAS_MASK=has_mask,
+            HAS_S_K=has_sk, PER_HEAD_MAT=is_matrix, HAS_MASK=has_mask, L_BUCKET=l_bucket,
         )
     else:
         raise ValueError(f"Unsupported codec: {codec}")

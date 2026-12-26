@@ -515,12 +515,19 @@ def main() -> None:
     tok = transformers.AutoTokenizer.from_pretrained(args.model, local_files_only=args.offline)
     if tok.pad_token_id is None:
         tok.pad_token = tok.eos_token
+    load_kwargs: Dict[str, Any] = {
+        "device_map": "cuda:0",
+        "local_files_only": args.offline,
+    }
+    tf_major = int(transformers.__version__.split(".")[0])
+    if tf_major >= 5:
+        load_kwargs["dtype"] = torch.bfloat16
+        load_kwargs["use_kernels"] = False
+    else:
+        load_kwargs["torch_dtype"] = torch.bfloat16
     model = transformers.AutoModelForCausalLM.from_pretrained(
         args.model,
-        dtype=torch.bfloat16,
-        device_map="cuda:0",
-        local_files_only=args.offline,
-        use_kernels=False,
+        **load_kwargs,
     ).eval()
 
     ds = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")

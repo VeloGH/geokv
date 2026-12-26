@@ -32,6 +32,15 @@ from geokv.config import GeoKVConfig
 
 def bench_cuda_us(fn, warmup: int = 15, iters: int = 70) -> float:
     """Measure median CUDA kernel execution latency in microseconds using CUDA events."""
+    # Trigger JIT compilation / Triton autotuning before clock-stabilizing warmup
+    fn()
+    torch.cuda.synchronize()
+    # Keep desktop/mobile GPUs locked at P0 boost clock after JIT pauses
+    _a = torch.empty((1024, 1024), device="cuda", dtype=torch.bfloat16)
+    _a.fill_(1.0)
+    for _ in range(4):
+        _ = _a @ _a
+    del _a
     for _ in range(warmup):
         fn()
     torch.cuda.synchronize()
