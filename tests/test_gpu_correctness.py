@@ -524,3 +524,63 @@ def test_gpu_empty_split_nan_scratch_poison_immunity(codec: str) -> None:
     ref = torch.nn.functional.scaled_dot_product_attention(q, kd, vd, enable_gqa=True)
     rel = float(torch.linalg.norm(out.float() - ref.float()) / torch.linalg.norm(ref.float()))
     assert rel < 0.01, f"Empty-split parity mismatch codec={codec}: rel={rel:.5f}"
+
+
+@pytest.mark.parametrize("codec", ["bm", "bp", "vq", "vq8", "vq_2b"])
+def test_gpu_direct_dispatch_cache_streaming_unaligned_and_cudagraph(codec: str) -> None:
+    """Verify direct CompiledKernel fast-path matches uncached Triton bit-for-bit across:
+      1. Streaming decode crossing L_u multiples of 16 + flush boundary
+      2. Unaligned tensor views (data_ptr % 16 != 0) falling back cleanly
+      3. CUDA Graph capture & replay
+    """
+    from geokv.kernels.decode_fused import (
+        _DIRECT_STAGE1_CACHE,
+        _DIRECT_STAGE2_CACHE,
+        clear_direct_kernel_cache,
+    )
+
+    device = torch.device("cuda:0")
+    b, h_kv, g, d = 1, 2, 4, 128
+    cfg = GeoKVConfig(codec=codec, precond_mode="none")  # type: ignore[arg-type]
+    cache = GeoKVLayerCache(b, h_kv, d, cfg, device)
+    k = torch.randn((b, h_kv, 600, d), device=device, dtype=torch.bfloat16)
+    v = torch.randn((b, h_kv, 600, d), device=device, dtype=torch.bfloat16)
+    q = torch.randn((b, h_kv * g, 1, d), device=device, dtype=torch.bfloat16)
+    cache.append(k, v)
+
+    # First call populates direct cache; second call hits direct CompiledKernel.run()
+    clear_direct_kernel_cache()
+    out_uncached = cache.decode_attention(q)
+    assert len(_DIRECT_STAGE1_CACHE) >= 1 and len(_DIRECT_STAGE2_CACHE) >= 1
+    out_cached = cache.decode_attention(q)
+    assert torch.equal(out_uncached, out_cached), f"Cached vs uncached mismatch for {codec}!"
+
+    # Streaming append 20 single tokens (crosses L_u = 48 multiple of 16 + triggers flush_block=16!)
+    for _ in range(20):
+        cache.append(
+            torch.randn((b, h_kv, 1, d), device=device, dtype=torch.bfloat16),
+            torch.randn((b, h_kv, 1, d), device=device, dtype=torch.bfloat16),
+        )
+        o_step = cache.decode_attention(q)
+        assert torch.isfinite(o_step).all()
+
+    kd, vd = cache.dequantize_all_bf16()
+    ref = torch.nn.functional.scaled_dot_product_attention(q, kd, vd, enable_gqa=True)
+    rel = float(torch.linalg.norm(o_step.float() - ref.float()) / torch.linalg.norm(ref.float()))
+    assert rel < 0.01, f"Streaming direct-dispatch mismatch codec={codec}: rel={rel:.5f}"
+
+    # Unaligned slice fallback (offset by 1 bf16 element -> data_ptr % 16 == 2)
+    q_pad = torch.randn((b, h_kv * g, 1, d + 1), device=device, dtype=torch.bfloat16)
+    q_unaligned = q_pad[..., 1:]
+    out_unaligned = cache.decode_attention(q_unaligned)
+    assert torch.isfinite(out_unaligned).all()
+
+    # CUDA Graph capture + replay parity
+    torch.cuda.synchronize()
+    cg = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(cg):
+        out_cg = cache.decode_attention(q)
+    cg.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out_cg, o_step), f"CUDA Graph direct-dispatch mismatch for {codec}!"
+

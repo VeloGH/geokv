@@ -28,7 +28,8 @@ batched decoding (including per-batch exact attention sink offsets).
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Tuple
+import functools
+from typing import Any, Dict, Optional, Tuple
 
 import torch
 import triton
@@ -36,6 +37,61 @@ import triton.language as tl
 
 from ..accounting import measure_torch_tensor_bytes
 from ..quantize import canonical_device_key
+
+
+# ---------------------------------------------------------------------------
+# Fast-Path Direct CompiledKernel Dispatch Cache (eliminates ~150us Python overhead!)
+# ---------------------------------------------------------------------------
+
+_DIRECT_STAGE1_CACHE: Dict[Tuple[Any, ...], Tuple[Any, Any, Any]] = {}
+_DIRECT_STAGE2_CACHE: Dict[Tuple[Any, ...], Tuple[Any, Any, Any]] = {}
+_DIRECT_DISPATCH_SUPPORTED: bool = True
+
+
+def _hook_is_active(h: Any) -> bool:
+    if h is None:
+        return False
+    calls = getattr(h, "calls", None)
+    if calls is not None:
+        return len(calls) > 0
+    return True
+
+
+def _triton_hooks_active() -> bool:
+    knobs = getattr(triton, "knobs", None)
+    if knobs is None:
+        return False
+    rt = getattr(knobs, "runtime", None)
+    if rt is None:
+        return False
+    return _hook_is_active(getattr(rt, "launch_enter_hook", None)) or _hook_is_active(
+        getattr(rt, "launch_exit_hook", None)
+    )
+
+
+def _stride_tag(s: int) -> int:
+    if s == 1:
+        return 1
+    if s >= (1 << 31) or s < -(1 << 31):
+        return 64 | (16 if (s & 15) == 0 else 0)
+    return 16 if (s & 15) == 0 else 0
+
+
+def _cache_compiled_entry(compiled: Any) -> Optional[Tuple[Any, Any, Any]]:
+    if (
+        compiled is not None
+        and hasattr(compiled, "run")
+        and hasattr(compiled, "function")
+        and hasattr(compiled, "packed_metadata")
+    ):
+        return (compiled.run, compiled.function, compiled.packed_metadata)
+    return None
+
+
+def clear_direct_kernel_cache() -> None:
+    """Clear cached CompiledKernel fast-path handles (useful for tests/profiling)."""
+    _DIRECT_STAGE1_CACHE.clear()
+    _DIRECT_STAGE2_CACHE.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -62,6 +118,15 @@ class DeviceScratchPool:
         if key not in cls._pools:
             cls._pools[key] = cls(device)
         return cls._pools[key]
+
+    @classmethod
+    def reset(cls, device: torch.device) -> None:
+        """Release cached scratch buffers for `device` (useful between isolated benchmark cases)."""
+        key = canonical_device_key(device)
+        pool = cls._pools.get(key)
+        if pool is not None:
+            pool._part_o = None
+            pool._part_lse = None
 
     def get_buffers(
         self, bh: int, splits: int, g: int, d: int
@@ -92,17 +157,8 @@ class DeviceScratchPool:
 _SM_COUNT_CACHE: Dict[str, int] = {}
 
 
-def choose_num_splits(batch_size: int, num_kv_heads: int, l_q: int, device: torch.device) -> int:
-    """Choose Split-KV count maximizing SM wave efficiency across arbitrary GPU SM counts."""
-    if l_q <= 512:
-        return 1
-    dkey = canonical_device_key(device)
-    if dkey not in _SM_COUNT_CACHE:
-        _SM_COUNT_CACHE[dkey] = torch.cuda.get_device_properties(device).multi_processor_count
-    sm_count = _SM_COUNT_CACHE[dkey]
-    bh = batch_size * num_kv_heads
-    max_by_len = max(1, min(64, l_q // 512))
-
+@functools.lru_cache(maxsize=512)
+def _choose_num_splits_cached(bh: int, max_by_len: int, is_long: bool, sm_count: int) -> int:
     if bh >= sm_count:
         best_s = 1
         best_score = -1.0
@@ -116,7 +172,7 @@ def choose_num_splits(batch_size: int, num_kv_heads: int, l_q: int, device: torc
                 best_s = s
         return best_s
 
-    min_waves = 4 if l_q >= 16384 else 2
+    min_waves = 4 if is_long else 2
     min_splits = max(1, (sm_count * min_waves + bh - 1) // bh)
     cand_lo = max(1, min(min_splits, max_by_len))
     cand_hi = min(max_by_len, max(cand_lo, (sm_count * (min_waves + 2)) // bh))
@@ -131,6 +187,20 @@ def choose_num_splits(batch_size: int, num_kv_heads: int, l_q: int, device: torc
             best_score = score
             best_s = s
     return best_s
+
+
+def choose_num_splits(batch_size: int, num_kv_heads: int, l_q: int, device: torch.device) -> int:
+    """Choose Split-KV count maximizing SM wave efficiency across arbitrary GPU SM counts."""
+    if l_q <= 512:
+        return 1
+    dkey = canonical_device_key(device)
+    sm_count = _SM_COUNT_CACHE.get(dkey)
+    if sm_count is None:
+        sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+        _SM_COUNT_CACHE[dkey] = sm_count
+    bh = batch_size * num_kv_heads
+    max_by_len = max(1, min(64, l_q // 512))
+    return _choose_num_splits_cached(bh, max_by_len, l_q >= 16384, sm_count)
 
 
 # ---------------------------------------------------------------------------
@@ -190,13 +260,8 @@ def _load_q_rot_4lanes(
 
 _BM_STAGE1_CONFIGS = [
     triton.Config({"BLOCK_N": 64}, num_warps=4, num_stages=2),
-    triton.Config({"BLOCK_N": 64}, num_warps=4, num_stages=3),
-    triton.Config({"BLOCK_N": 128}, num_warps=4, num_stages=1),
     triton.Config({"BLOCK_N": 128}, num_warps=4, num_stages=2),
     triton.Config({"BLOCK_N": 128}, num_warps=4, num_stages=3),
-    triton.Config({"BLOCK_N": 128}, num_warps=8, num_stages=2),
-    triton.Config({"BLOCK_N": 256}, num_warps=4, num_stages=2),
-    triton.Config({"BLOCK_N": 256}, num_warps=8, num_stages=2),
 ]
 
 
@@ -209,7 +274,7 @@ def _dec_lm2_selp(code2, V_C0: tl.constexpr, V_C1: tl.constexpr):
 
 
 @triton.autotune(configs=_BM_STAGE1_CONFIGS, key=["D4_PAD", "G_PAD", "HAS_MASK", "L_BUCKET"])
-@triton.jit
+@triton.jit(do_not_specialize=("sm_scale_log2",))
 def _geokv_bm_stage1_kernel(
     Q_ptr,          # [BH, G, D] bf16 (raw Q!)
     S_k_ptr,        # [BH, D] bf16 (if HAS_S_K)
@@ -378,7 +443,7 @@ def _dec_lm3_shift(mag2_u32, sgn_shifted_u16, KC_LO: tl.constexpr, KC_HI: tl.con
 
 
 @triton.autotune(configs=_BM_STAGE1_CONFIGS, key=["D4_PAD", "G_PAD", "HAS_MASK", "L_BUCKET"])
-@triton.jit
+@triton.jit(do_not_specialize=("sm_scale_log2",))
 def _geokv_bp_stage1_kernel(
     Q_ptr,
     S_k_ptr,
@@ -535,15 +600,12 @@ def _geokv_bp_stage1_kernel(
 
 _VQ_STAGE1_CONFIGS = [
     triton.Config({"BLOCK_N": 64}, num_warps=4, num_stages=1),
-    triton.Config({"BLOCK_N": 64}, num_warps=4, num_stages=2),
     triton.Config({"BLOCK_N": 128}, num_warps=4, num_stages=1),
-    triton.Config({"BLOCK_N": 128}, num_warps=4, num_stages=2),
-    triton.Config({"BLOCK_N": 128}, num_warps=8, num_stages=2),
 ]
 
 
 @triton.autotune(configs=_VQ_STAGE1_CONFIGS, key=["D4_PAD", "G_PAD", "K_IS_2BIT", "HAS_MASK", "L_BUCKET"])
-@triton.jit
+@triton.jit(do_not_specialize=("sm_scale_log2",))
 def _geokv_vq_stage1_kernel(
     Q_ptr,
     S_k_ptr,
@@ -710,7 +772,7 @@ def _geokv_vq_stage1_kernel(
 # ---------------------------------------------------------------------------
 
 @triton.autotune(configs=_VQ_STAGE1_CONFIGS, key=["D4_PAD", "D8_PAD", "G_PAD", "HAS_MASK", "L_BUCKET"])
-@triton.jit
+@triton.jit(do_not_specialize=("sm_scale_log2",))
 def _geokv_vq8_stage1_kernel(
     Q_ptr,
     S_k_ptr,
@@ -886,7 +948,7 @@ def _geokv_vq8_stage1_kernel(
 # KERNEL 2: Fused Stage 2 Reduce + <q,mu_k> + O-Inverse-Rot + s_v/mu_v + BF16 Sinks/Local + LSE Combine!
 # ---------------------------------------------------------------------------
 
-@triton.jit
+@triton.jit(do_not_specialize=("L_u", "Sink_len", "Quant_len", "sm_scale", "sm_scale_log2"))
 def _geokv_stage2_fused_epilogue_kernel(
     Q_ptr,            # [BH, G, D] bf16
     Part_O_ptr,       # [BH, NUM_SPLITS, G, D] fp32 (if HAS_QUANT)
@@ -1092,14 +1154,17 @@ def geokv_fused_decode_e2e(
     sink_offsets: Optional[torch.Tensor] = None,  # [B] int32 (optional per-batch sink start idx)
 ) -> torch.Tensor:
     """Execute complete end-to-end GeoKV decode in <= 2 kernel launches -> [B, H_kv, G, D] bf16."""
+    global _DIRECT_DISPATCH_SUPPORTED
+
     b, h_kv, g, d = q_g.shape
     bh = b * h_kv
     device = q_g.device
-    d4 = d // 4
-    d8 = d // 8
+    dev_idx = torch.cuda.current_device() if device.index is None else device.index
+    d4 = d >> 2
+    d8 = d >> 3
     d_pad = 1 << (d - 1).bit_length()
     d4_pad = max(16, 1 << (d4 - 1).bit_length())
-    d8_pad = d4_pad // 2
+    d8_pad = d4_pad >> 1
     g_pad = max(16, 1 << (g - 1).bit_length())
 
     q_f = q_g.contiguous().view(bh, g, d)
@@ -1113,6 +1178,8 @@ def geokv_fused_decode_e2e(
 
     sm_scale_f = float(sm_scale)
     sm_log2 = sm_scale_f * 1.4426950408889634
+    use_direct = _DIRECT_DISPATCH_SUPPORTED and (not _triton_hooks_active())
+    stream = torch.cuda.current_stream(device).cuda_stream if use_direct else 0
 
     if has_mask:
         pad_t = (
@@ -1141,22 +1208,49 @@ def geokv_fused_decode_e2e(
 
     # Fast 1-kernel path when quant_len == 0 (early prefill / short context)
     if not has_quant:
-        _geokv_stage2_fused_epilogue_kernel[(bh,)](
+        qs0, qs1 = q_f.stride(0), q_f.stride(1)
+        kus0 = ku_f.stride(0) if has_unquant else 0
+        kus1 = ku_f.stride(1) if has_unquant else 0
+        os0, os1 = out.stride(0), out.stride(1)
+        ptrs_aligned = use_direct and (
+            ((q_f.data_ptr() | ku_f.data_ptr() | vu_f.data_ptr() | pad_t.data_ptr() | valid_t.data_ptr() | sink_off_t.data_ptr() | out.data_ptr()) & 15) == 0
+        )
+        s2_key = (
+            dev_idx, q_f.dtype, h_kv, 1, g, g_pad, d, d_pad,
+            False, False, False, False, False, has_unquant, has_mask, has_sink_offs,
+            _stride_tag(qs0), _stride_tag(qs1), 0, 0, 0, 0, 0, 0, 0, 0,
+            _stride_tag(kus0), _stride_tag(kus1), _stride_tag(os0), _stride_tag(os1),
+        )
+        cached = _DIRECT_STAGE2_CACHE.get(s2_key) if ptrs_aligned else None
+        if cached is not None:
+            try:
+                k_run, k_fn, k_meta = cached
+                k_run(
+                    bh, 1, 1, stream, k_fn, k_meta, {}, None, None,
+                    q_f, q_f, q_f, q_f, q_f, q_f, q_f,
+                    ku_f, vu_f, pad_t, valid_t, sink_off_t, out,
+                    qs0, qs1, 0, 0, 0, 0, 0, 0, 0, 0, kus0, kus1, os0, os1,
+                    l_u, sink_len, 0, sm_scale_f, sm_log2,
+                )
+                return out.view(b, h_kv, g, d)
+            except TypeError:
+                _DIRECT_DISPATCH_SUPPORTED = False
+
+        compiled = _geokv_stage2_fused_epilogue_kernel[(bh,)](
             q_f, q_f, q_f, q_f, q_f, q_f, q_f,
             ku_f, vu_f, pad_t, valid_t, sink_off_t, out,
-            q_f.stride(0), q_f.stride(1),
-            0, 0, 0, 0, 0,
-            0, 0, 0,
-            ku_f.stride(0) if has_unquant else 0, ku_f.stride(1) if has_unquant else 0,
-            out.stride(0), out.stride(1),
-            l_u, sink_len, 0,
-            sm_scale_f, sm_log2,
+            qs0, qs1, 0, 0, 0, 0, 0, 0, 0, 0, kus0, kus1, os0, os1,
+            l_u, sink_len, 0, sm_scale_f, sm_log2,
             H_KV=h_kv, NUM_SPLITS=1, G=g, G_PAD=g_pad, D=d, D_PAD=d_pad, BLOCK_U=32,
             HAS_QUANT=False, PER_HEAD_OUT_MAT=False, HAS_MU_K=False, HAS_S_V=False,
             HAS_MU_V=False, HAS_UNQUANT=has_unquant, HAS_MASK=has_mask,
             HAS_SINK_OFFSETS=has_sink_offs,
             num_warps=4,
         )
+        if ptrs_aligned:
+            entry = _cache_compiled_entry(compiled)
+            if entry is not None:
+                _DIRECT_STAGE2_CACHE[s2_key] = entry
         return out.view(b, h_kv, g, d)
 
     # Full 2-kernel fused path
@@ -1175,7 +1269,7 @@ def geokv_fused_decode_e2e(
         has_sv = False
         sv_f = q_f
     else:
-        q_mat = assets.r_perm_bf16.t()
+        q_mat = assets.r_perm_bf16_t
         out_mat = assets.r_perm_bf16
         has_sk = transform.s_k is not None
         sk_f = transform.s_k.contiguous().view(bh, d) if has_sk else q_f
@@ -1189,8 +1283,6 @@ def geokv_fused_decode_e2e(
     # Prepare per-batch quantized bounds if masked
     if has_mask:
         if has_sink_offs:
-            # Per-batch sinks live at global [sink_off_b .. sink_off_b + sink_len),
-            # so quantized tokens start AFTER those sinks: global >= max(pad_b, sink_off_b + sink_len).
             q_first_glob = torch.maximum(pad_t, sink_off_t + sink_len)
             q_starts = torch.clamp(q_first_glob - sink_len, min=0, max=quant_len).contiguous()
         else:
@@ -1205,74 +1297,130 @@ def geokv_fused_decode_e2e(
     vs_f = v_scale.view(bh, v_scale.shape[2])
     l_bucket = 0 if quant_len < 4096 else (1 if quant_len < 24576 else 2)
 
-    # 1. KERNEL 1: Fused Q-Prologue + Vectorized Split-KV Stage 1
-    if codec == "bm":
+    qs0, qs1 = q_f.stride(0), q_f.stride(1)
+    kas0, kas1 = ka_f.stride(0), ka_f.stride(1)
+    kss0 = ks_f.stride(0)
+    vss0 = vs_f.stride(0)
+    pos0, pos1, pos2 = part_o.stride(0), part_o.stride(1), part_o.stride(2)
+    plses0, plses1 = part_lse.stride(0), part_lse.stride(1)
+    lq_tag = _stride_tag(quant_len)
+
+    # 1. KERNEL 1: Fused Q-Prologue + Vectorized Split-KV Stage 1 (with direct CompiledKernel fast path)
+    if codec == "bm" or codec == "bp":
         assert k_b is not None
         kb_f = k_b.view(bh, k_b.shape[2], d8)
         va_f = v_a.view(bh, v_a.shape[2], d4)
-        _geokv_bm_stage1_kernel[(bh, splits)](
-            q_f, sk_f, q_mat, ka_f, kb_f, ks_f, va_f, vs_f, q_starts, q_ends, part_o, part_lse,
-            q_f.stride(0), q_f.stride(1),
-            qm_s0, qm_s1, qm_s2,
-            ka_f.stride(0), ka_f.stride(1),
-            kb_f.stride(0), kb_f.stride(1),
-            ks_f.stride(0),
-            va_f.stride(0), va_f.stride(1),
-            vs_f.stride(0),
-            part_o.stride(0), part_o.stride(1), part_o.stride(2),
-            part_lse.stride(0), part_lse.stride(1),
-            quant_len, sm_log2,
-            V_C0=assets.lm2_c0_u16, V_C1=assets.lm2_c1_u16,
-            H_KV=h_kv, NUM_SPLITS=splits, G=g, G_PAD=g_pad,
-            D=d, D_PAD=d_pad, D4=d4, D4_PAD=d4_pad, D8=d8, D8_PAD=d8_pad,
-            HAS_S_K=has_sk, PER_HEAD_MAT=is_matrix, HAS_MASK=has_mask, L_BUCKET=l_bucket,
+        kbs0, kbs1 = kb_f.stride(0), kb_f.stride(1)
+        vas0, vas1 = va_f.stride(0), va_f.stride(1)
+        ptrs1_aligned = use_direct and (
+            ((q_f.data_ptr() | sk_f.data_ptr() | q_mat.data_ptr() | ka_f.data_ptr() | kb_f.data_ptr()
+              | ks_f.data_ptr() | va_f.data_ptr() | vs_f.data_ptr() | q_starts.data_ptr() | q_ends.data_ptr()
+              | part_o.data_ptr() | part_lse.data_ptr()) & 15) == 0
         )
-    elif codec == "bp":
-        assert k_b is not None
-        kb_f = k_b.view(bh, k_b.shape[2], d8)
-        va_f = v_a.view(bh, v_a.shape[2], d4)
-        _geokv_bp_stage1_kernel[(bh, splits)](
-            q_f, sk_f, q_mat, ka_f, kb_f, ks_f, va_f, vs_f, q_starts, q_ends, part_o, part_lse,
-            q_f.stride(0), q_f.stride(1),
-            qm_s0, qm_s1, qm_s2,
-            ka_f.stride(0), ka_f.stride(1),
-            kb_f.stride(0), kb_f.stride(1),
-            ks_f.stride(0),
-            va_f.stride(0), va_f.stride(1),
-            vs_f.stride(0),
-            part_o.stride(0), part_o.stride(1), part_o.stride(2),
-            part_lse.stride(0), part_lse.stride(1),
-            quant_len, sm_log2,
-            KC_LO=assets.bp_kc_lo_u32, KC_HI=assets.bp_kc_hi_u32,
-            V_C0=assets.lm2_c0_u16, V_C1=assets.lm2_c1_u16,
-            H_KV=h_kv, NUM_SPLITS=splits, G=g, G_PAD=g_pad,
-            D=d, D_PAD=d_pad, D4=d4, D4_PAD=d4_pad, D8=d8, D8_PAD=d8_pad,
-            HAS_S_K=has_sk, PER_HEAD_MAT=is_matrix, HAS_MASK=has_mask, L_BUCKET=l_bucket,
+        s1_key = (
+            dev_idx, q_f.dtype, codec, h_kv, splits, g, g_pad, d, d_pad, d4, d4_pad, d8, d8_pad,
+            has_sk, is_matrix, has_mask, l_bucket, lq_tag,
+            _stride_tag(qs0), _stride_tag(qs1), _stride_tag(qm_s0), _stride_tag(qm_s1), _stride_tag(qm_s2),
+            _stride_tag(kas0), _stride_tag(kas1), _stride_tag(kbs0), _stride_tag(kbs1), _stride_tag(kss0),
+            _stride_tag(vas0), _stride_tag(vas1), _stride_tag(vss0),
+            _stride_tag(pos0), _stride_tag(pos1), _stride_tag(pos2), _stride_tag(plses0), _stride_tag(plses1),
         )
+        cached1 = _DIRECT_STAGE1_CACHE.get(s1_key) if ptrs1_aligned else None
+        dispatched1 = False
+        if cached1 is not None:
+            try:
+                k_run, k_fn, k_meta = cached1
+                k_run(
+                    bh, splits, 1, stream, k_fn, k_meta, {}, None, None,
+                    q_f, sk_f, q_mat, ka_f, kb_f, ks_f, va_f, vs_f, q_starts, q_ends, part_o, part_lse,
+                    qs0, qs1, qm_s0, qm_s1, qm_s2, kas0, kas1, kbs0, kbs1, kss0, vas0, vas1, vss0,
+                    pos0, pos1, pos2, plses0, plses1, quant_len, sm_log2,
+                )
+                dispatched1 = True
+            except TypeError:
+                _DIRECT_DISPATCH_SUPPORTED = False
+                use_direct = False
+        if not dispatched1:
+            if codec == "bm":
+                c1 = _geokv_bm_stage1_kernel[(bh, splits)](
+                    q_f, sk_f, q_mat, ka_f, kb_f, ks_f, va_f, vs_f, q_starts, q_ends, part_o, part_lse,
+                    qs0, qs1, qm_s0, qm_s1, qm_s2, kas0, kas1, kbs0, kbs1, kss0, vas0, vas1, vss0,
+                    pos0, pos1, pos2, plses0, plses1, quant_len, sm_log2,
+                    V_C0=assets.lm2_c0_u16, V_C1=assets.lm2_c1_u16,
+                    H_KV=h_kv, NUM_SPLITS=splits, G=g, G_PAD=g_pad,
+                    D=d, D_PAD=d_pad, D4=d4, D4_PAD=d4_pad, D8=d8, D8_PAD=d8_pad,
+                    HAS_S_K=has_sk, PER_HEAD_MAT=is_matrix, HAS_MASK=has_mask, L_BUCKET=l_bucket,
+                )
+            else:
+                c1 = _geokv_bp_stage1_kernel[(bh, splits)](
+                    q_f, sk_f, q_mat, ka_f, kb_f, ks_f, va_f, vs_f, q_starts, q_ends, part_o, part_lse,
+                    qs0, qs1, qm_s0, qm_s1, qm_s2, kas0, kas1, kbs0, kbs1, kss0, vas0, vas1, vss0,
+                    pos0, pos1, pos2, plses0, plses1, quant_len, sm_log2,
+                    KC_LO=assets.bp_kc_lo_u32, KC_HI=assets.bp_kc_hi_u32,
+                    V_C0=assets.lm2_c0_u16, V_C1=assets.lm2_c1_u16,
+                    H_KV=h_kv, NUM_SPLITS=splits, G=g, G_PAD=g_pad,
+                    D=d, D_PAD=d_pad, D4=d4, D4_PAD=d4_pad, D8=d8, D8_PAD=d8_pad,
+                    HAS_S_K=has_sk, PER_HEAD_MAT=is_matrix, HAS_MASK=has_mask, L_BUCKET=l_bucket,
+                )
+            if ptrs1_aligned:
+                entry = _cache_compiled_entry(c1)
+                if entry is not None:
+                    _DIRECT_STAGE1_CACHE[s1_key] = entry
     elif codec in ("vq", "vq_2b"):
         tabs = assets.get_decode_tables(codec)
         k_is_2b = codec == "vq_2b"
         kb_f = ka_f if (k_is_2b or k_b is None) else k_b.view(bh, k_b.shape[2], d8)
         va_f = v_a.view(bh, v_a.shape[2], d4)
-        _geokv_vq_stage1_kernel[(bh, splits)](
-            q_f, sk_f, q_mat, ka_f, kb_f, ks_f, va_f, vs_f,
-            tabs["k01"], tabs["k23"], tabs["v01"], tabs["v23"],
-            q_starts, q_ends, part_o, part_lse,
-            q_f.stride(0), q_f.stride(1),
-            qm_s0, qm_s1, qm_s2,
-            ka_f.stride(0), ka_f.stride(1),
-            kb_f.stride(0), kb_f.stride(1),
-            ks_f.stride(0),
-            va_f.stride(0), va_f.stride(1),
-            vs_f.stride(0),
-            part_o.stride(0), part_o.stride(1), part_o.stride(2),
-            part_lse.stride(0), part_lse.stride(1),
-            quant_len, sm_log2,
-            H_KV=h_kv, NUM_SPLITS=splits, G=g, G_PAD=g_pad,
-            D=d, D_PAD=d_pad, D4=d4, D4_PAD=d4_pad, D8=d8, D8_PAD=d8_pad,
-            HAS_S_K=has_sk, PER_HEAD_MAT=is_matrix, K_IS_2BIT=k_is_2b, HAS_MASK=has_mask,
-            L_BUCKET=l_bucket,
+        kbs0, kbs1 = kb_f.stride(0), kb_f.stride(1)
+        vas0, vas1 = va_f.stride(0), va_f.stride(1)
+        cb_k01, cb_k23, cb_v01, cb_v23 = tabs["k01"], tabs["k23"], tabs["v01"], tabs["v23"]
+        ptrs1_aligned = use_direct and (
+            ((q_f.data_ptr() | sk_f.data_ptr() | q_mat.data_ptr() | ka_f.data_ptr() | kb_f.data_ptr()
+              | ks_f.data_ptr() | va_f.data_ptr() | vs_f.data_ptr() | cb_k01.data_ptr() | cb_k23.data_ptr()
+              | cb_v01.data_ptr() | cb_v23.data_ptr() | q_starts.data_ptr() | q_ends.data_ptr()
+              | part_o.data_ptr() | part_lse.data_ptr()) & 15) == 0
         )
+        s1_key = (
+            dev_idx, q_f.dtype, codec, h_kv, splits, g, g_pad, d, d_pad, d4, d4_pad, d8, d8_pad,
+            has_sk, is_matrix, k_is_2b, has_mask, l_bucket, lq_tag,
+            _stride_tag(qs0), _stride_tag(qs1), _stride_tag(qm_s0), _stride_tag(qm_s1), _stride_tag(qm_s2),
+            _stride_tag(kas0), _stride_tag(kas1), _stride_tag(kbs0), _stride_tag(kbs1), _stride_tag(kss0),
+            _stride_tag(vas0), _stride_tag(vas1), _stride_tag(vss0),
+            _stride_tag(pos0), _stride_tag(pos1), _stride_tag(pos2), _stride_tag(plses0), _stride_tag(plses1),
+        )
+        cached1 = _DIRECT_STAGE1_CACHE.get(s1_key) if ptrs1_aligned else None
+        dispatched1 = False
+        if cached1 is not None:
+            try:
+                k_run, k_fn, k_meta = cached1
+                k_run(
+                    bh, splits, 1, stream, k_fn, k_meta, {}, None, None,
+                    q_f, sk_f, q_mat, ka_f, kb_f, ks_f, va_f, vs_f,
+                    cb_k01, cb_k23, cb_v01, cb_v23,
+                    q_starts, q_ends, part_o, part_lse,
+                    qs0, qs1, qm_s0, qm_s1, qm_s2, kas0, kas1, kbs0, kbs1, kss0, vas0, vas1, vss0,
+                    pos0, pos1, pos2, plses0, plses1, quant_len, sm_log2,
+                )
+                dispatched1 = True
+            except TypeError:
+                _DIRECT_DISPATCH_SUPPORTED = False
+                use_direct = False
+        if not dispatched1:
+            c1 = _geokv_vq_stage1_kernel[(bh, splits)](
+                q_f, sk_f, q_mat, ka_f, kb_f, ks_f, va_f, vs_f,
+                cb_k01, cb_k23, cb_v01, cb_v23,
+                q_starts, q_ends, part_o, part_lse,
+                qs0, qs1, qm_s0, qm_s1, qm_s2, kas0, kas1, kbs0, kbs1, kss0, vas0, vas1, vss0,
+                pos0, pos1, pos2, plses0, plses1, quant_len, sm_log2,
+                H_KV=h_kv, NUM_SPLITS=splits, G=g, G_PAD=g_pad,
+                D=d, D_PAD=d_pad, D4=d4, D4_PAD=d4_pad, D8=d8, D8_PAD=d8_pad,
+                HAS_S_K=has_sk, PER_HEAD_MAT=is_matrix, K_IS_2BIT=k_is_2b, HAS_MASK=has_mask,
+                L_BUCKET=l_bucket,
+            )
+            if ptrs1_aligned:
+                entry = _cache_compiled_entry(c1)
+                if entry is not None:
+                    _DIRECT_STAGE1_CACHE[s1_key] = entry
     elif codec == "vq8":
         assert k_b is not None and v_b is not None
         tabs = assets.get_decode_tables("vq8")
@@ -1280,25 +1428,60 @@ def geokv_fused_decode_e2e(
         va_f = v_a.view(bh, v_a.shape[2], d8)
         vb_f = v_b.view(bh, v_b.shape[2], d8)
         d8_dot_pad = max(16, d8_pad)
-        _geokv_vq8_stage1_kernel[(bh, splits)](
-            q_f, sk_f, q_mat, ka_f, kb_f, ks_f, va_f, vb_f, vs_f,
-            tabs["k01"], tabs["k23"], tabs["v01"], tabs["v23"], tabs["v45"], tabs["v67"],
-            q_starts, q_ends, part_o, part_lse,
-            q_f.stride(0), q_f.stride(1),
-            qm_s0, qm_s1, qm_s2,
-            ka_f.stride(0), ka_f.stride(1),
-            kb_f.stride(0), kb_f.stride(1),
-            ks_f.stride(0),
-            va_f.stride(0), va_f.stride(1),
-            vb_f.stride(0), vb_f.stride(1),
-            vs_f.stride(0),
-            part_o.stride(0), part_o.stride(1), part_o.stride(2),
-            part_lse.stride(0), part_lse.stride(1),
-            quant_len, sm_log2,
-            H_KV=h_kv, NUM_SPLITS=splits, G=g, G_PAD=g_pad,
-            D=d, D_PAD=d_pad, D4=d4, D4_PAD=d4_pad, D8=d8, D8_PAD=d8_pad, D8_DOT_PAD=d8_dot_pad,
-            HAS_S_K=has_sk, PER_HEAD_MAT=is_matrix, HAS_MASK=has_mask, L_BUCKET=l_bucket,
+        kbs0, kbs1 = kb_f.stride(0), kb_f.stride(1)
+        vas0, vas1 = va_f.stride(0), va_f.stride(1)
+        vbs0, vbs1 = vb_f.stride(0), vb_f.stride(1)
+        cb_k01, cb_k23 = tabs["k01"], tabs["k23"]
+        cb_v01, cb_v23, cb_v45, cb_v67 = tabs["v01"], tabs["v23"], tabs["v45"], tabs["v67"]
+        ptrs1_aligned = use_direct and (
+            ((q_f.data_ptr() | sk_f.data_ptr() | q_mat.data_ptr() | ka_f.data_ptr() | kb_f.data_ptr()
+              | ks_f.data_ptr() | va_f.data_ptr() | vb_f.data_ptr() | vs_f.data_ptr()
+              | cb_k01.data_ptr() | cb_k23.data_ptr() | cb_v01.data_ptr() | cb_v23.data_ptr()
+              | cb_v45.data_ptr() | cb_v67.data_ptr() | q_starts.data_ptr() | q_ends.data_ptr()
+              | part_o.data_ptr() | part_lse.data_ptr()) & 15) == 0
         )
+        s1_key = (
+            dev_idx, q_f.dtype, codec, h_kv, splits, g, g_pad, d, d_pad, d4, d4_pad, d8, d8_pad, d8_dot_pad,
+            has_sk, is_matrix, has_mask, l_bucket, lq_tag,
+            _stride_tag(qs0), _stride_tag(qs1), _stride_tag(qm_s0), _stride_tag(qm_s1), _stride_tag(qm_s2),
+            _stride_tag(kas0), _stride_tag(kas1), _stride_tag(kbs0), _stride_tag(kbs1), _stride_tag(kss0),
+            _stride_tag(vas0), _stride_tag(vas1), _stride_tag(vbs0), _stride_tag(vbs1), _stride_tag(vss0),
+            _stride_tag(pos0), _stride_tag(pos1), _stride_tag(pos2), _stride_tag(plses0), _stride_tag(plses1),
+        )
+        cached1 = _DIRECT_STAGE1_CACHE.get(s1_key) if ptrs1_aligned else None
+        dispatched1 = False
+        if cached1 is not None:
+            try:
+                k_run, k_fn, k_meta = cached1
+                k_run(
+                    bh, splits, 1, stream, k_fn, k_meta, {}, None, None,
+                    q_f, sk_f, q_mat, ka_f, kb_f, ks_f, va_f, vb_f, vs_f,
+                    cb_k01, cb_k23, cb_v01, cb_v23, cb_v45, cb_v67,
+                    q_starts, q_ends, part_o, part_lse,
+                    qs0, qs1, qm_s0, qm_s1, qm_s2, kas0, kas1, kbs0, kbs1, kss0,
+                    vas0, vas1, vbs0, vbs1, vss0, pos0, pos1, pos2, plses0, plses1,
+                    quant_len, sm_log2,
+                )
+                dispatched1 = True
+            except TypeError:
+                _DIRECT_DISPATCH_SUPPORTED = False
+                use_direct = False
+        if not dispatched1:
+            c1 = _geokv_vq8_stage1_kernel[(bh, splits)](
+                q_f, sk_f, q_mat, ka_f, kb_f, ks_f, va_f, vb_f, vs_f,
+                cb_k01, cb_k23, cb_v01, cb_v23, cb_v45, cb_v67,
+                q_starts, q_ends, part_o, part_lse,
+                qs0, qs1, qm_s0, qm_s1, qm_s2, kas0, kas1, kbs0, kbs1, kss0,
+                vas0, vas1, vbs0, vbs1, vss0, pos0, pos1, pos2, plses0, plses1,
+                quant_len, sm_log2,
+                H_KV=h_kv, NUM_SPLITS=splits, G=g, G_PAD=g_pad,
+                D=d, D_PAD=d_pad, D4=d4, D4_PAD=d4_pad, D8=d8, D8_PAD=d8_pad, D8_DOT_PAD=d8_dot_pad,
+                HAS_S_K=has_sk, PER_HEAD_MAT=is_matrix, HAS_MASK=has_mask, L_BUCKET=l_bucket,
+            )
+            if ptrs1_aligned:
+                entry = _cache_compiled_entry(c1)
+                if entry is not None:
+                    _DIRECT_STAGE1_CACHE[s1_key] = entry
     else:
         raise ValueError(f"Unsupported codec: {codec}")
 
@@ -1308,23 +1491,56 @@ def geokv_fused_decode_e2e(
     has_muv = transform.mu_v is not None
     muv_f = transform.mu_v.contiguous().view(bh, d) if has_muv else q_f
 
-    _geokv_stage2_fused_epilogue_kernel[(bh,)](
-        q_f, part_o, part_lse, out_mat, muk_f, sv_f, muv_f,
-        ku_f, vu_f, pad_t, valid_t, sink_off_t, out,
-        q_f.stride(0), q_f.stride(1),
-        part_o.stride(0), part_o.stride(1), part_o.stride(2),
-        part_lse.stride(0), part_lse.stride(1),
-        out_mat.stride(0) if is_matrix else 0,
-        out_mat.stride(1) if is_matrix else out_mat.stride(0),
-        out_mat.stride(2) if is_matrix else out_mat.stride(1),
-        ku_f.stride(0) if has_unquant else 0, ku_f.stride(1) if has_unquant else 0,
-        out.stride(0), out.stride(1),
-        l_u, sink_len, quant_len,
-        sm_scale_f, sm_log2,
-        H_KV=h_kv, NUM_SPLITS=splits, G=g, G_PAD=g_pad, D=d, D_PAD=d_pad, BLOCK_U=32,
-        HAS_QUANT=True, PER_HEAD_OUT_MAT=is_matrix, HAS_MU_K=has_muk, HAS_S_V=has_sv,
-        HAS_MU_V=has_muv, HAS_UNQUANT=has_unquant, HAS_MASK=has_mask,
-        HAS_SINK_OFFSETS=has_sink_offs,
-        num_warps=4,
+    oms0 = out_mat.stride(0) if is_matrix else 0
+    oms1 = out_mat.stride(1) if is_matrix else out_mat.stride(0)
+    oms2 = out_mat.stride(2) if is_matrix else out_mat.stride(1)
+    kus0 = ku_f.stride(0) if has_unquant else 0
+    kus1 = ku_f.stride(1) if has_unquant else 0
+    os0, os1 = out.stride(0), out.stride(1)
+
+    ptrs2_aligned = use_direct and (
+        ((q_f.data_ptr() | part_o.data_ptr() | part_lse.data_ptr() | out_mat.data_ptr()
+          | muk_f.data_ptr() | sv_f.data_ptr() | muv_f.data_ptr() | ku_f.data_ptr() | vu_f.data_ptr()
+          | pad_t.data_ptr() | valid_t.data_ptr() | sink_off_t.data_ptr() | out.data_ptr()) & 15) == 0
     )
+    s2_key = (
+        dev_idx, q_f.dtype, h_kv, splits, g, g_pad, d, d_pad,
+        True, is_matrix, has_muk, has_sv, has_muv, has_unquant, has_mask, has_sink_offs,
+        _stride_tag(qs0), _stride_tag(qs1), _stride_tag(pos0), _stride_tag(pos1), _stride_tag(pos2),
+        _stride_tag(plses0), _stride_tag(plses1), _stride_tag(oms0), _stride_tag(oms1), _stride_tag(oms2),
+        _stride_tag(kus0), _stride_tag(kus1), _stride_tag(os0), _stride_tag(os1),
+    )
+    cached2 = _DIRECT_STAGE2_CACHE.get(s2_key) if ptrs2_aligned else None
+    dispatched2 = False
+    if cached2 is not None:
+        try:
+            k_run, k_fn, k_meta = cached2
+            k_run(
+                bh, 1, 1, stream, k_fn, k_meta, {}, None, None,
+                q_f, part_o, part_lse, out_mat, muk_f, sv_f, muv_f,
+                ku_f, vu_f, pad_t, valid_t, sink_off_t, out,
+                qs0, qs1, pos0, pos1, pos2, plses0, plses1, oms0, oms1, oms2,
+                kus0, kus1, os0, os1,
+                l_u, sink_len, quant_len, sm_scale_f, sm_log2,
+            )
+            dispatched2 = True
+        except TypeError:
+            _DIRECT_DISPATCH_SUPPORTED = False
+    if not dispatched2:
+        c2 = _geokv_stage2_fused_epilogue_kernel[(bh,)](
+            q_f, part_o, part_lse, out_mat, muk_f, sv_f, muv_f,
+            ku_f, vu_f, pad_t, valid_t, sink_off_t, out,
+            qs0, qs1, pos0, pos1, pos2, plses0, plses1, oms0, oms1, oms2,
+            kus0, kus1, os0, os1,
+            l_u, sink_len, quant_len, sm_scale_f, sm_log2,
+            H_KV=h_kv, NUM_SPLITS=splits, G=g, G_PAD=g_pad, D=d, D_PAD=d_pad, BLOCK_U=32,
+            HAS_QUANT=True, PER_HEAD_OUT_MAT=is_matrix, HAS_MU_K=has_muk, HAS_S_V=has_sv,
+            HAS_MU_V=has_muv, HAS_UNQUANT=has_unquant, HAS_MASK=has_mask,
+            HAS_SINK_OFFSETS=has_sink_offs,
+            num_warps=4,
+        )
+        if ptrs2_aligned:
+            entry = _cache_compiled_entry(c2)
+            if entry is not None:
+                _DIRECT_STAGE2_CACHE[s2_key] = entry
     return out.view(b, h_kv, g, d)

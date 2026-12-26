@@ -62,6 +62,7 @@ class SharedGPUAssets:
         # reconstructed on-the-fly via `self.get_r_canonical_f32()` (0 persistent extra bytes!).
         r_perm_np = np.ascontiguousarray(r_np[perm].astype(np.float32))
         self.r_perm_bf16 = torch.from_numpy(r_perm_np).to(device=device, dtype=torch.bfloat16).contiguous()
+        self.r_perm_bf16_t = self.r_perm_bf16.t()  # 0-byte transpose view cached for zero-overhead decode dispatch
         self._inv_perm_np = inv_perm
 
         # Register-only compile-time BF16 bit constants (0 GPU memory bytes!)
