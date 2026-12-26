@@ -112,10 +112,18 @@ def test_secant_scale_exact_parallel_inner_product(codec: str) -> None:
 
     va, vb, vbeta = encode_v_np(x, codec, scale_mode="secant", quantize_scale_fp16=False)
     vu_hat = decode_v_unit_np(va, vb, codec)
-    v_hat = vu_hat * vbeta[:, None]
-    vip = np.sum(x * v_hat, axis=1)
+    v_hat_sec = vu_hat * vbeta[:, None]
+    vip = np.sum(x * v_hat_sec, axis=1)
     vrel_err = np.max(np.abs(vip - x2) / x2)
     assert vrel_err < 1e-12, f"codec={codec} V secant parallel error {vrel_err}"
+
+    # Verify Asymmetric Secant-K / MSE-V optimality: MSE V strictly lowers L2 value distortion vs Secant V
+    va_m, vb_m, vbeta_m = encode_v_np(x, codec, scale_mode="mse", quantize_scale_fp16=False)
+    vu_hat_m = decode_v_unit_np(va_m, vb_m, codec)
+    v_hat_mse = vu_hat_m * vbeta_m[:, None]
+    l2_mse = float(np.sum((x - v_hat_mse) ** 2))
+    l2_sec = float(np.sum((x - v_hat_sec) ** 2))
+    assert l2_mse < l2_sec, f"codec={codec} expected MSE V L2 ({l2_mse}) < Secant V L2 ({l2_sec})"
 
 
 def test_degenerate_inputs_are_nan_free() -> None:

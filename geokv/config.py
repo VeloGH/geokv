@@ -15,10 +15,13 @@ class GeoKVConfig:
     """Configuration for GeoKV compression and fused 2-kernel Triton decode.
 
     Default configuration (`codec="bm"`, `precond_mode="none"`, `center_k=True`,
-    `center_v=True`, `k_scale_mode="secant"`, `v_scale_mode="secant"`,
+    `center_v=True`, `k_scale_mode="secant"`, `v_scale_mode="mse"`,
     `sink_size=4`, `local_window=32`, `flush_block=16`) uses:
       - Exact shift-invariant per-head centering (mu_k, mu_v) + Mezzadri Haar rotation
-      - Dual-Secant unbiased-projection scaling (beta = ||x||^2 / <x, u_hat>) on BOTH K and V
+      - Asymmetric Secant-K / MSE-V scaling:
+          * Keys  : Secant unbiased parallel projection (beta_K = ||k||^2 / <k, u_hat>)
+          * Values: Exact L2-optimal MSE scaling (beta_V = <v, u_hat> / ||u_hat||^2),
+                    eliminating 1/cos(theta) value norm blowup across deep layers at 32K+
       - Keys  : 3-bit BitMagic symmetric uniform (3.00 b/e payload + 0.125 b/e FP16 scale)
       - Values: 2-bit exact Gaussian Lloyd-Max   (2.00 b/e payload + 0.125 b/e FP16 scale)
       - Asymptotic quantized rate = 2.625 bits/elem (6.095x vs BF16)
@@ -39,7 +42,7 @@ class GeoKVConfig:
     center_k: bool = True
     center_v: bool = True
     k_scale_mode: ScaleMode = "secant"
-    v_scale_mode: ScaleMode = "secant"
+    v_scale_mode: ScaleMode = "mse"
     sink_size: int = 4
     local_window: int = 32
     flush_block: int = 16
