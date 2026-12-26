@@ -494,3 +494,33 @@ def test_gpu_per_batch_left_padded_sinks_and_device_key_dedup() -> None:
             got = out_gpu[bi, hi * g : (hi + 1) * g]
             rel = float(np.linalg.norm(got - ref) / max(np.linalg.norm(ref), 1e-6))
             assert rel < 0.008, f"Left-padded sink parity failed batch={bi} pad={p}: rel={rel:.5f}"
+
+
+@pytest.mark.parametrize("codec", ["bm", "bp", "vq", "vq8", "vq_2b"])
+def test_gpu_empty_split_nan_scratch_poison_immunity(codec: str) -> None:
+    """Regression test: empty Split-KV tiles (e.g. L=16384 with H_kv=2, splits=28) must NEVER
+    propagate NaN/Inf from uninitialized DeviceScratchPool._part_o into Stage 2 output!
+    """
+    from geokv.kernels.decode_fused import DeviceScratchPool
+
+    device = torch.device("cuda:0")
+    b, h_kv, g, d, total_l = 1, 2, 6, 128, 16384
+    cfg = GeoKVConfig(codec=codec, precond_mode="none")  # type: ignore[arg-type]
+    cache = GeoKVLayerCache(b, h_kv, d, cfg, device)
+    k = torch.randn((b, h_kv, total_l, d), device=device, dtype=torch.bfloat16)
+    v = torch.randn((b, h_kv, total_l, d), device=device, dtype=torch.bfloat16)
+    q = torch.randn((b, h_kv * g, 1, d), device=device, dtype=torch.bfloat16)
+    cache.append(k, v)
+
+    # Explicitly poison entire DeviceScratchPool._part_o with NaN so any 0.0 * NaN fails instantly!
+    pool = DeviceScratchPool.get(device)
+    po, plse = pool.get_buffers(b * h_kv, 32, g, d)
+    po.fill_(float("nan"))
+    plse.fill_(float("nan"))
+
+    out = cache.decode_attention(q, num_splits=28)
+    assert torch.isfinite(out).all(), f"NaN/Inf leaked from empty split in codec={codec}!"
+    kd, vd = cache.dequantize_all_bf16()
+    ref = torch.nn.functional.scaled_dot_product_attention(q, kd, vd, enable_gqa=True)
+    rel = float(torch.linalg.norm(out.float() - ref.float()) / torch.linalg.norm(ref.float()))
+    assert rel < 0.01, f"Empty-split parity mismatch codec={codec}: rel={rel:.5f}"

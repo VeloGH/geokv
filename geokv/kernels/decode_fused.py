@@ -955,9 +955,10 @@ def _geokv_stage2_fused_epilogue_kernel(
         for s in range(NUM_SPLITS):
             lse_s = tl.load(plse_base + s * stride_plse_s + offs_g, mask=mask_g, other=-float("inf"))
             valid = lse_s > -1e30
-            w = tl.where(valid, tl.exp(lse_s - m_max), 0.0)
-            o_s = tl.load(po_base + s * stride_po_s, mask=mask_gd, other=0.0)
-            o_acc += w[:, None] * o_s
+            diff_s = tl.where(valid, lse_s - m_max, -1e30)
+            w = tl.where(valid, tl.exp(diff_s), 0.0)
+            o_s = tl.load(po_base + s * stride_po_s, mask=mask_gd & valid[:, None], other=0.0)
+            o_acc += tl.where(valid[:, None], w[:, None] * o_s, 0.0)
             denom += w
 
         inv_denom = tl.where(denom > 0.0, 1.0 / denom, 0.0)
