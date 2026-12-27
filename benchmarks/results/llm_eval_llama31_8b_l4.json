@@ -1,0 +1,1846 @@
+{
+  "model": "NousResearch/Meta-Llama-3.1-8B-Instruct",
+  "gpu": {
+    "name": "NVIDIA L4",
+    "sm_count": 58,
+    "total_vram_gb": 22.03,
+    "compute_capability": "8.9",
+    "torch_version": "2.14.1+cu130",
+    "transformers_version": "5.24.1"
+  },
+  "num_layers": 32,
+  "num_attention_heads": 32,
+  "num_key_value_heads": 8,
+  "head_dim": 128,
+  "max_position_embeddings": 131072,
+  "yarn_factor": null,
+  "wikitext2_ppl": {
+    "prefill_len": 4096,
+    "eval_len_per_window": 256,
+    "n_windows": 3,
+    "total_eval_tokens": 768,
+    "bf16_ppl": 7.04742,
+    "variants": {
+      "GeoKV-BM": {
+        "ppl": 7.1439,
+        "delta_ppl": 0.09649,
+        "rel_ppl_pct": 1.369,
+        "mean_kl": 0.010402,
+        "top1_match_pct": 95.96,
+        "true_bits_per_elem": 2.8601,
+        "compression_vs_bf16": 5.594,
+        "fused_decode_calls": 24480
+      },
+      "GeoKV-BP": {
+        "ppl": 7.18876,
+        "delta_ppl": 0.14134,
+        "rel_ppl_pct": 2.006,
+        "mean_kl": 0.010191,
+        "top1_match_pct": 95.57,
+        "true_bits_per_elem": 2.8601,
+        "compression_vs_bf16": 5.594,
+        "fused_decode_calls": 24480
+      },
+      "GeoKV-VQ": {
+        "ppl": 7.10263,
+        "delta_ppl": 0.05521,
+        "rel_ppl_pct": 0.783,
+        "mean_kl": 0.007587,
+        "top1_match_pct": 95.44,
+        "true_bits_per_elem": 2.8604,
+        "compression_vs_bf16": 5.594,
+        "fused_decode_calls": 24480
+      },
+      "GeoKV-VQ_2B": {
+        "ppl": 7.28898,
+        "delta_ppl": 0.24156,
+        "rel_ppl_pct": 3.428,
+        "mean_kl": 0.020399,
+        "top1_match_pct": 95.57,
+        "true_bits_per_elem": 2.3527,
+        "compression_vs_bf16": 6.801,
+        "fused_decode_calls": 24480
+      }
+    },
+    "baselines": {
+      "KIVI-4bit": {
+        "ppl": 7.08946,
+        "delta_ppl": 0.04205,
+        "rel_ppl_pct": 0.597,
+        "mean_kl": 0.003063,
+        "top1_match_pct": 97.14,
+        "true_bits_per_elem": 5.0049,
+        "compression_vs_bf16": 3.197
+      },
+      "KIVI-2bit": {
+        "ppl": 7.53487,
+        "delta_ppl": 0.48746,
+        "rel_ppl_pct": 6.917,
+        "mean_kl": 0.060782,
+        "top1_match_pct": 89.84,
+        "true_bits_per_elem": 3.0927,
+        "compression_vs_bf16": 5.174
+      },
+      "KIVI-2bit+Sinks": {
+        "ppl": 7.1602,
+        "delta_ppl": 0.11278,
+        "rel_ppl_pct": 1.6,
+        "mean_kl": 0.019787,
+        "top1_match_pct": 93.88,
+        "true_bits_per_elem": 3.1074,
+        "compression_vs_bf16": 5.149
+      },
+      "TurboQuant-MSE+SL": {
+        "ppl": 7.15612,
+        "delta_ppl": 0.1087,
+        "rel_ppl_pct": 1.542,
+        "mean_kl": 0.014659,
+        "top1_match_pct": 93.62,
+        "true_bits_per_elem": 2.7852,
+        "compression_vs_bf16": 5.745
+      },
+      "TurboQuant-MSE+CSL": {
+        "ppl": 7.24444,
+        "delta_ppl": 0.19703,
+        "rel_ppl_pct": 2.796,
+        "mean_kl": 0.016864,
+        "top1_match_pct": 94.79,
+        "true_bits_per_elem": 2.7888,
+        "compression_vs_bf16": 5.737
+      },
+      "QJL+SL": {
+        "ppl": 7.69382,
+        "delta_ppl": 0.64641,
+        "rel_ppl_pct": 9.172,
+        "mean_kl": 0.073766,
+        "top1_match_pct": 87.5,
+        "true_bits_per_elem": 2.8479,
+        "compression_vs_bf16": 5.618
+      },
+      "QJL+CSL": {
+        "ppl": 7.37989,
+        "delta_ppl": 0.33247,
+        "rel_ppl_pct": 4.718,
+        "mean_kl": 0.035824,
+        "top1_match_pct": 91.41,
+        "true_bits_per_elem": 2.8516,
+        "compression_vs_bf16": 5.611
+      },
+      "PolarQuant+SL": {
+        "ppl": 7.18737,
+        "delta_ppl": 0.13995,
+        "rel_ppl_pct": 1.986,
+        "mean_kl": 0.016129,
+        "top1_match_pct": 94.4,
+        "true_bits_per_elem": 2.7852,
+        "compression_vs_bf16": 5.745
+      },
+      "PolarQuant+CSL": {
+        "ppl": 7.23314,
+        "delta_ppl": 0.18572,
+        "rel_ppl_pct": 2.635,
+        "mean_kl": 0.013909,
+        "top1_match_pct": 95.7,
+        "true_bits_per_elem": 2.7888,
+        "compression_vs_bf16": 5.737
+      },
+      "PolarQuant-4b+CSL": {
+        "ppl": 7.09406,
+        "delta_ppl": 0.04664,
+        "rel_ppl_pct": 0.662,
+        "mean_kl": 0.004915,
+        "top1_match_pct": 97.4,
+        "true_bits_per_elem": 4.0253,
+        "compression_vs_bf16": 3.975
+      }
+    }
+  },
+  "e2e_model_generate": [
+    {
+      "batch_size": 1,
+      "seq_len": 4096,
+      "gen_tokens": 32,
+      "chunked_prefill": true,
+      "bf16": {
+        "oom": false,
+        "decode_ms_per_step": 67.81,
+        "decode_tok_per_sec": 14.75,
+        "wall_generate_s": 3.601,
+        "wall_tok_per_sec": 8.89,
+        "peak_vram_mb": 16078.2,
+        "base_vram_mb": 15324.9,
+        "kv_mb": 516.0,
+        "true_bits_per_elem": 16.0,
+        "kv_compression_vs_bf16": 1.0,
+        "fused_decode_calls": 0
+      },
+      "geokv": {
+        "GeoKV-BM": {
+          "oom": false,
+          "decode_ms_per_step": 70.0,
+          "decode_tok_per_sec": 14.29,
+          "wall_generate_s": 3.82,
+          "wall_tok_per_sec": 8.38,
+          "peak_vram_mb": 15655.7,
+          "base_vram_mb": 15324.9,
+          "kv_mb": 91.97,
+          "true_bits_per_elem": 2.8525,
+          "kv_compression_vs_bf16": 5.609,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 0.969,
+          "peak_vram_saved_mb": 422.5
+        },
+        "GeoKV-BP": {
+          "oom": false,
+          "decode_ms_per_step": 70.61,
+          "decode_tok_per_sec": 14.16,
+          "wall_generate_s": 3.872,
+          "wall_tok_per_sec": 8.26,
+          "peak_vram_mb": 15655.7,
+          "base_vram_mb": 15324.9,
+          "kv_mb": 91.97,
+          "true_bits_per_elem": 2.8525,
+          "kv_compression_vs_bf16": 5.609,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 0.96,
+          "peak_vram_saved_mb": 422.5
+        },
+        "GeoKV-VQ_2B": {
+          "oom": false,
+          "decode_ms_per_step": 71.08,
+          "decode_tok_per_sec": 14.07,
+          "wall_generate_s": 3.999,
+          "wall_tok_per_sec": 8.0,
+          "peak_vram_mb": 15639.9,
+          "base_vram_mb": 15324.9,
+          "kv_mb": 75.72,
+          "true_bits_per_elem": 2.3486,
+          "kv_compression_vs_bf16": 6.813,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 0.954,
+          "peak_vram_saved_mb": 438.3
+        }
+      },
+      "baselines": {
+        "KIVI-4bit": {
+          "oom": false,
+          "decode_ms_per_step": 87.48,
+          "decode_tok_per_sec": 11.43,
+          "wall_generate_s": 4.306,
+          "wall_tok_per_sec": 7.43,
+          "peak_vram_mb": 15733.7,
+          "base_vram_mb": 15324.9,
+          "kv_mb": 163.38,
+          "true_bits_per_elem": 5.0672,
+          "kv_compression_vs_bf16": 3.158,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 0.775,
+          "peak_vram_saved_mb": 344.5
+        },
+        "QJL+CSL": {
+          "oom": false,
+          "decode_ms_per_step": 135.5,
+          "decode_tok_per_sec": 7.38,
+          "wall_generate_s": 5.946,
+          "wall_tok_per_sec": 5.38,
+          "peak_vram_mb": 15657.7,
+          "base_vram_mb": 15324.9,
+          "kv_mb": 92.23,
+          "true_bits_per_elem": 2.8605,
+          "kv_compression_vs_bf16": 5.593,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 0.5,
+          "peak_vram_saved_mb": 420.5
+        },
+        "PolarQuant+CSL": {
+          "oom": false,
+          "decode_ms_per_step": 198.22,
+          "decode_tok_per_sec": 5.04,
+          "wall_generate_s": 7.907,
+          "wall_tok_per_sec": 4.05,
+          "peak_vram_mb": 15655.7,
+          "base_vram_mb": 15324.9,
+          "kv_mb": 90.21,
+          "true_bits_per_elem": 2.7977,
+          "kv_compression_vs_bf16": 5.719,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 0.342,
+          "peak_vram_saved_mb": 422.5
+        }
+      }
+    },
+    {
+      "batch_size": 1,
+      "seq_len": 16384,
+      "gen_tokens": 32,
+      "chunked_prefill": true,
+      "bf16": {
+        "oom": false,
+        "decode_ms_per_step": 87.91,
+        "decode_tok_per_sec": 11.38,
+        "wall_generate_s": 11.133,
+        "wall_tok_per_sec": 2.87,
+        "peak_vram_mb": 17854.1,
+        "base_vram_mb": 15325.0,
+        "kv_mb": 2052.0,
+        "true_bits_per_elem": 16.0,
+        "kv_compression_vs_bf16": 1.0,
+        "fused_decode_calls": 0
+      },
+      "geokv": {
+        "GeoKV-BM": {
+          "oom": false,
+          "decode_ms_per_step": 71.9,
+          "decode_tok_per_sec": 13.91,
+          "wall_generate_s": 14.132,
+          "wall_tok_per_sec": 2.26,
+          "peak_vram_mb": 16090.5,
+          "base_vram_mb": 15325.0,
+          "kv_mb": 344.63,
+          "true_bits_per_elem": 2.6873,
+          "kv_compression_vs_bf16": 5.954,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 1.223,
+          "peak_vram_saved_mb": 1763.6
+        },
+        "GeoKV-BP": {
+          "oom": false,
+          "decode_ms_per_step": 72.34,
+          "decode_tok_per_sec": 13.82,
+          "wall_generate_s": 14.309,
+          "wall_tok_per_sec": 2.24,
+          "peak_vram_mb": 16090.8,
+          "base_vram_mb": 15325.3,
+          "kv_mb": 344.63,
+          "true_bits_per_elem": 2.6873,
+          "kv_compression_vs_bf16": 5.954,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 1.215,
+          "peak_vram_saved_mb": 1763.3
+        },
+        "GeoKV-VQ_2B": {
+          "oom": false,
+          "decode_ms_per_step": 73.03,
+          "decode_tok_per_sec": 13.69,
+          "wall_generate_s": 13.302,
+          "wall_tok_per_sec": 2.41,
+          "peak_vram_mb": 16019.1,
+          "base_vram_mb": 15325.3,
+          "kv_mb": 280.32,
+          "true_bits_per_elem": 2.1859,
+          "kv_compression_vs_bf16": 7.32,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 1.204,
+          "peak_vram_saved_mb": 1835.0
+        }
+      },
+      "baselines": {
+        "KIVI-4bit": {
+          "oom": false,
+          "decode_ms_per_step": 183.32,
+          "decode_tok_per_sec": 5.45,
+          "wall_generate_s": 15.002,
+          "wall_tok_per_sec": 2.13,
+          "peak_vram_mb": 16298.5,
+          "base_vram_mb": 15325.3,
+          "kv_mb": 595.38,
+          "true_bits_per_elem": 4.6426,
+          "kv_compression_vs_bf16": 3.446,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 0.48,
+          "peak_vram_saved_mb": 1555.6
+        },
+        "QJL+CSL": {
+          "oom": false,
+          "decode_ms_per_step": 270.83,
+          "decode_tok_per_sec": 3.69,
+          "wall_generate_s": 18.872,
+          "wall_tok_per_sec": 1.7,
+          "peak_vram_mb": 16093.4,
+          "base_vram_mb": 15325.3,
+          "kv_mb": 350.23,
+          "true_bits_per_elem": 2.731,
+          "kv_compression_vs_bf16": 5.859,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 0.325,
+          "peak_vram_saved_mb": 1760.7
+        },
+        "PolarQuant+CSL": {
+          "oom": false,
+          "decode_ms_per_step": 538.18,
+          "decode_tok_per_sec": 1.86,
+          "wall_generate_s": 27.146,
+          "wall_tok_per_sec": 1.18,
+          "peak_vram_mb": 16102.8,
+          "base_vram_mb": 15325.3,
+          "kv_mb": 342.21,
+          "true_bits_per_elem": 2.6684,
+          "kv_compression_vs_bf16": 5.996,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 0.163,
+          "peak_vram_saved_mb": 1751.3
+        }
+      }
+    },
+    {
+      "batch_size": 1,
+      "seq_len": 32768,
+      "gen_tokens": 32,
+      "chunked_prefill": true,
+      "bf16": {
+        "oom": false,
+        "decode_ms_per_step": 116.52,
+        "decode_tok_per_sec": 8.58,
+        "wall_generate_s": 26.815,
+        "wall_tok_per_sec": 1.19,
+        "peak_vram_mb": 20318.6,
+        "base_vram_mb": 15325.5,
+        "kv_mb": 4100.0,
+        "true_bits_per_elem": 16.0,
+        "kv_compression_vs_bf16": 1.0,
+        "fused_decode_calls": 0
+      },
+      "geokv": {
+        "GeoKV-BM": {
+          "oom": false,
+          "decode_ms_per_step": 72.66,
+          "decode_tok_per_sec": 13.76,
+          "wall_generate_s": 35.418,
+          "wall_tok_per_sec": 0.9,
+          "peak_vram_mb": 16650.0,
+          "base_vram_mb": 15325.5,
+          "kv_mb": 680.63,
+          "true_bits_per_elem": 2.6562,
+          "kv_compression_vs_bf16": 6.024,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 1.604,
+          "peak_vram_saved_mb": 3668.6
+        },
+        "GeoKV-BP": {
+          "oom": false,
+          "decode_ms_per_step": 73.86,
+          "decode_tok_per_sec": 13.54,
+          "wall_generate_s": 35.981,
+          "wall_tok_per_sec": 0.89,
+          "peak_vram_mb": 16650.0,
+          "base_vram_mb": 15325.5,
+          "kv_mb": 680.63,
+          "true_bits_per_elem": 2.6562,
+          "kv_compression_vs_bf16": 6.024,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 1.578,
+          "peak_vram_saved_mb": 3668.6
+        },
+        "GeoKV-VQ_2B": {
+          "oom": false,
+          "decode_ms_per_step": 74.17,
+          "decode_tok_per_sec": 13.48,
+          "wall_generate_s": 35.946,
+          "wall_tok_per_sec": 0.89,
+          "peak_vram_mb": 16519.8,
+          "base_vram_mb": 15325.5,
+          "kv_mb": 552.32,
+          "true_bits_per_elem": 2.1555,
+          "kv_compression_vs_bf16": 7.423,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 1.571,
+          "peak_vram_saved_mb": 3798.8
+        }
+      },
+      "baselines": {
+        "KIVI-4bit": {
+          "oom": false,
+          "decode_ms_per_step": 299.84,
+          "decode_tok_per_sec": 3.34,
+          "wall_generate_s": 36.069,
+          "wall_tok_per_sec": 0.89,
+          "peak_vram_mb": 17139.1,
+          "base_vram_mb": 15325.5,
+          "kv_mb": 1171.38,
+          "true_bits_per_elem": 4.5714,
+          "kv_compression_vs_bf16": 3.5,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 0.389,
+          "peak_vram_saved_mb": 3179.5
+        },
+        "QJL+CSL": {
+          "oom": false,
+          "decode_ms_per_step": 441.8,
+          "decode_tok_per_sec": 2.26,
+          "wall_generate_s": 44.372,
+          "wall_tok_per_sec": 0.72,
+          "peak_vram_mb": 16663.4,
+          "base_vram_mb": 15325.5,
+          "kv_mb": 694.23,
+          "true_bits_per_elem": 2.7093,
+          "kv_compression_vs_bf16": 5.906,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 0.264,
+          "peak_vram_saved_mb": 3655.2
+        },
+        "PolarQuant+CSL": {
+          "oom": false,
+          "decode_ms_per_step": 976.02,
+          "decode_tok_per_sec": 1.02,
+          "wall_generate_s": 60.617,
+          "wall_tok_per_sec": 0.53,
+          "peak_vram_mb": 16649.4,
+          "base_vram_mb": 15325.5,
+          "kv_mb": 678.21,
+          "true_bits_per_elem": 2.6467,
+          "kv_compression_vs_bf16": 6.045,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 0.119,
+          "peak_vram_saved_mb": 3669.2
+        }
+      }
+    },
+    {
+      "batch_size": 4,
+      "seq_len": 8192,
+      "gen_tokens": 32,
+      "chunked_prefill": true,
+      "bf16": {
+        "oom": false,
+        "decode_ms_per_step": 119.41,
+        "decode_tok_per_sec": 33.5,
+        "wall_generate_s": 17.96,
+        "wall_tok_per_sec": 7.13,
+        "peak_vram_mb": 20066.4,
+        "base_vram_mb": 15325.5,
+        "kv_mb": 4112.0,
+        "true_bits_per_elem": 16.0,
+        "kv_compression_vs_bf16": 1.0,
+        "fused_decode_calls": 0
+      },
+      "geokv": {
+        "GeoKV-BM": {
+          "oom": false,
+          "decode_ms_per_step": 75.65,
+          "decode_tok_per_sec": 52.88,
+          "wall_generate_s": 23.103,
+          "wall_tok_per_sec": 5.54,
+          "peak_vram_mb": 16512.9,
+          "base_vram_mb": 15325.5,
+          "kv_mb": 705.05,
+          "true_bits_per_elem": 2.7437,
+          "kv_compression_vs_bf16": 5.831,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 1.578,
+          "peak_vram_saved_mb": 3553.5
+        },
+        "GeoKV-BP": {
+          "oom": false,
+          "decode_ms_per_step": 76.71,
+          "decode_tok_per_sec": 52.14,
+          "wall_generate_s": 24.711,
+          "wall_tok_per_sec": 5.18,
+          "peak_vram_mb": 16579.0,
+          "base_vram_mb": 15325.5,
+          "kv_mb": 705.05,
+          "true_bits_per_elem": 2.7437,
+          "kv_compression_vs_bf16": 5.831,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 1.557,
+          "peak_vram_saved_mb": 3487.4
+        },
+        "GeoKV-VQ_2B": {
+          "oom": false,
+          "decode_ms_per_step": 76.84,
+          "decode_tok_per_sec": 52.05,
+          "wall_generate_s": 26.129,
+          "wall_tok_per_sec": 4.9,
+          "peak_vram_mb": 16342.8,
+          "base_vram_mb": 15325.5,
+          "kv_mb": 575.8,
+          "true_bits_per_elem": 2.2408,
+          "kv_compression_vs_bf16": 7.14,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 1.554,
+          "peak_vram_saved_mb": 3723.6
+        }
+      },
+      "baselines": {
+        "KIVI-4bit": {
+          "oom": false,
+          "decode_ms_per_step": 288.1,
+          "decode_tok_per_sec": 13.88,
+          "wall_generate_s": 25.2,
+          "wall_tok_per_sec": 5.08,
+          "peak_vram_mb": 17118.7,
+          "base_vram_mb": 15325.5,
+          "kv_mb": 1229.5,
+          "true_bits_per_elem": 4.7846,
+          "kv_compression_vs_bf16": 3.344,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 0.414,
+          "peak_vram_saved_mb": 2947.7
+        },
+        "QJL+CSL": {
+          "oom": false,
+          "decode_ms_per_step": 596.39,
+          "decode_tok_per_sec": 6.71,
+          "wall_generate_s": 40.182,
+          "wall_tok_per_sec": 3.19,
+          "peak_vram_mb": 16804.9,
+          "base_vram_mb": 15325.5,
+          "kv_mb": 712.72,
+          "true_bits_per_elem": 2.7736,
+          "kv_compression_vs_bf16": 5.769,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 0.2,
+          "peak_vram_saved_mb": 3261.5
+        },
+        "PolarQuant+CSL": {
+          "oom": false,
+          "decode_ms_per_step": 586.74,
+          "decode_tok_per_sec": 6.82,
+          "wall_generate_s": 38.32,
+          "wall_tok_per_sec": 3.34,
+          "peak_vram_mb": 16724.6,
+          "base_vram_mb": 15325.5,
+          "kv_mb": 696.72,
+          "true_bits_per_elem": 2.7113,
+          "kv_compression_vs_bf16": 5.901,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 0.204,
+          "peak_vram_saved_mb": 3341.8
+        }
+      }
+    },
+    {
+      "batch_size": 8,
+      "seq_len": 4096,
+      "gen_tokens": 32,
+      "chunked_prefill": true,
+      "bf16": {
+        "oom": false,
+        "decode_ms_per_step": 120.16,
+        "decode_tok_per_sec": 66.58,
+        "wall_generate_s": 16.788,
+        "wall_tok_per_sec": 15.25,
+        "peak_vram_mb": 20032.0,
+        "base_vram_mb": 15325.5,
+        "kv_mb": 4128.0,
+        "true_bits_per_elem": 16.0,
+        "kv_compression_vs_bf16": 1.0,
+        "fused_decode_calls": 0
+      },
+      "geokv": {
+        "GeoKV-BM": {
+          "oom": false,
+          "decode_ms_per_step": 76.39,
+          "decode_tok_per_sec": 104.72,
+          "wall_generate_s": 19.859,
+          "wall_tok_per_sec": 12.89,
+          "peak_vram_mb": 16807.0,
+          "base_vram_mb": 15325.5,
+          "kv_mb": 735.42,
+          "true_bits_per_elem": 2.8511,
+          "kv_compression_vs_bf16": 5.612,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 1.573,
+          "peak_vram_saved_mb": 3225.0
+        },
+        "GeoKV-BP": {
+          "oom": false,
+          "decode_ms_per_step": 76.67,
+          "decode_tok_per_sec": 104.34,
+          "wall_generate_s": 21.277,
+          "wall_tok_per_sec": 12.03,
+          "peak_vram_mb": 16938.3,
+          "base_vram_mb": 15325.9,
+          "kv_mb": 735.42,
+          "true_bits_per_elem": 2.8511,
+          "kv_compression_vs_bf16": 5.612,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 1.567,
+          "peak_vram_saved_mb": 3093.7
+        },
+        "GeoKV-VQ_2B": {
+          "oom": false,
+          "decode_ms_per_step": 77.36,
+          "decode_tok_per_sec": 103.42,
+          "wall_generate_s": 23.754,
+          "wall_tok_per_sec": 10.78,
+          "peak_vram_mb": 16597.9,
+          "base_vram_mb": 15325.9,
+          "kv_mb": 605.42,
+          "true_bits_per_elem": 2.3471,
+          "kv_compression_vs_bf16": 6.817,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 1.553,
+          "peak_vram_saved_mb": 3434.1
+        }
+      },
+      "baselines": {
+        "KIVI-4bit": {
+          "oom": false,
+          "decode_ms_per_step": 309.42,
+          "decode_tok_per_sec": 25.85,
+          "wall_generate_s": 24.253,
+          "wall_tok_per_sec": 10.56,
+          "peak_vram_mb": 17265.4,
+          "base_vram_mb": 15325.9,
+          "kv_mb": 1307.0,
+          "true_bits_per_elem": 5.0671,
+          "kv_compression_vs_bf16": 3.158,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 0.388,
+          "peak_vram_saved_mb": 2766.6
+        },
+        "QJL+CSL": {
+          "oom": false,
+          "decode_ms_per_step": 640.5,
+          "decode_tok_per_sec": 12.49,
+          "wall_generate_s": 40.017,
+          "wall_tok_per_sec": 6.4,
+          "peak_vram_mb": 16964.0,
+          "base_vram_mb": 15325.9,
+          "kv_mb": 737.38,
+          "true_bits_per_elem": 2.8587,
+          "kv_compression_vs_bf16": 5.597,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 0.188,
+          "peak_vram_saved_mb": 3068.0
+        },
+        "PolarQuant+CSL": {
+          "oom": false,
+          "decode_ms_per_step": 670.91,
+          "decode_tok_per_sec": 11.92,
+          "wall_generate_s": 39.671,
+          "wall_tok_per_sec": 6.45,
+          "peak_vram_mb": 16854.9,
+          "base_vram_mb": 15325.9,
+          "kv_mb": 721.41,
+          "true_bits_per_elem": 2.7968,
+          "kv_compression_vs_bf16": 5.721,
+          "fused_decode_calls": 1024,
+          "decode_speedup_vs_bf16": 0.179,
+          "peak_vram_saved_mb": 3177.1
+        }
+      }
+    }
+  ],
+  "niah": {
+    "depths": [
+      0.05,
+      0.25,
+      0.5,
+      0.75,
+      0.95
+    ],
+    "by_length": {
+      "4096": {
+        "bf16": {
+          "acc": 1.0,
+          "hits": "5/5",
+          "details": [
+            {
+              "depth": 0.05,
+              "ok": true
+            },
+            {
+              "depth": 0.25,
+              "ok": true
+            },
+            {
+              "depth": 0.5,
+              "ok": true
+            },
+            {
+              "depth": 0.75,
+              "ok": true
+            },
+            {
+              "depth": 0.95,
+              "ok": true
+            }
+          ]
+        },
+        "geokv": {
+          "GeoKV-BM": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.867,
+            "avg_ms_per_tok": 105.55,
+            "details": [
+              {
+                "depth": 0.05,
+                "passkey": "322387",
+                "ok": true,
+                "true_bits": 2.8645,
+                "ms_per_tok": 215.18
+              },
+              {
+                "depth": 0.25,
+                "passkey": "330306",
+                "ok": true,
+                "true_bits": 2.8645,
+                "ms_per_tok": 70.4
+              },
+              {
+                "depth": 0.5,
+                "passkey": "338225",
+                "ok": true,
+                "true_bits": 2.8645,
+                "ms_per_tok": 70.57
+              },
+              {
+                "depth": 0.75,
+                "passkey": "346144",
+                "ok": true,
+                "true_bits": 2.8708,
+                "ms_per_tok": 86.06
+              },
+              {
+                "depth": 0.95,
+                "passkey": "354063",
+                "ok": true,
+                "true_bits": 2.8708,
+                "ms_per_tok": 85.57
+              }
+            ]
+          },
+          "GeoKV-BP": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.867,
+            "avg_ms_per_tok": 83.08,
+            "details": [
+              {
+                "depth": 0.05,
+                "passkey": "322387",
+                "ok": true,
+                "true_bits": 2.8645,
+                "ms_per_tok": 97.27
+              },
+              {
+                "depth": 0.25,
+                "passkey": "330306",
+                "ok": true,
+                "true_bits": 2.8645,
+                "ms_per_tok": 71.52
+              },
+              {
+                "depth": 0.5,
+                "passkey": "338225",
+                "ok": true,
+                "true_bits": 2.8645,
+                "ms_per_tok": 71.11
+              },
+              {
+                "depth": 0.75,
+                "passkey": "346144",
+                "ok": true,
+                "true_bits": 2.8708,
+                "ms_per_tok": 88.11
+              },
+              {
+                "depth": 0.95,
+                "passkey": "354063",
+                "ok": true,
+                "true_bits": 2.8708,
+                "ms_per_tok": 87.41
+              }
+            ]
+          },
+          "GeoKV-VQ_2B": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.3594,
+            "avg_ms_per_tok": 77.98,
+            "details": [
+              {
+                "depth": 0.05,
+                "passkey": "322387",
+                "ok": true,
+                "true_bits": 2.3584,
+                "ms_per_tok": 88.77
+              },
+              {
+                "depth": 0.25,
+                "passkey": "330306",
+                "ok": true,
+                "true_bits": 2.3584,
+                "ms_per_tok": 71.3
+              },
+              {
+                "depth": 0.5,
+                "passkey": "338225",
+                "ok": true,
+                "true_bits": 2.3584,
+                "ms_per_tok": 71.19
+              },
+              {
+                "depth": 0.75,
+                "passkey": "346144",
+                "ok": true,
+                "true_bits": 2.3636,
+                "ms_per_tok": 87.46
+              },
+              {
+                "depth": 0.95,
+                "passkey": "354063",
+                "ok": true,
+                "true_bits": 2.3584,
+                "ms_per_tok": 71.18
+              }
+            ]
+          }
+        },
+        "baselines": {
+          "KIVI-4bit": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 5.0938,
+            "details": [
+              {
+                "depth": 0.05,
+                "ok": true,
+                "true_bits": 5.0894
+              },
+              {
+                "depth": 0.25,
+                "ok": true,
+                "true_bits": 5.0894
+              },
+              {
+                "depth": 0.5,
+                "ok": true,
+                "true_bits": 5.0894
+              },
+              {
+                "depth": 0.75,
+                "ok": true,
+                "true_bits": 5.1005
+              },
+              {
+                "depth": 0.95,
+                "ok": true,
+                "true_bits": 5.1005
+              }
+            ]
+          },
+          "KIVI-2bit+Sinks": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 3.1764,
+            "details": [
+              {
+                "depth": 0.05,
+                "ok": true,
+                "true_bits": 3.1736
+              },
+              {
+                "depth": 0.25,
+                "ok": true,
+                "true_bits": 3.1736
+              },
+              {
+                "depth": 0.5,
+                "ok": true,
+                "true_bits": 3.1736
+              },
+              {
+                "depth": 0.75,
+                "ok": true,
+                "true_bits": 3.1805
+              },
+              {
+                "depth": 0.95,
+                "ok": true,
+                "true_bits": 3.1805
+              }
+            ]
+          },
+          "TurboQuant-MSE+SL": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.7983,
+            "details": [
+              {
+                "depth": 0.05,
+                "ok": true,
+                "true_bits": 2.7959
+              },
+              {
+                "depth": 0.25,
+                "ok": true,
+                "true_bits": 2.7959
+              },
+              {
+                "depth": 0.5,
+                "ok": true,
+                "true_bits": 2.7959
+              },
+              {
+                "depth": 0.75,
+                "ok": true,
+                "true_bits": 2.802
+              },
+              {
+                "depth": 0.95,
+                "ok": true,
+                "true_bits": 2.802
+              }
+            ]
+          },
+          "TurboQuant-MSE+CSL": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.801,
+            "details": [
+              {
+                "depth": 0.05,
+                "ok": true,
+                "true_bits": 2.7998
+              },
+              {
+                "depth": 0.25,
+                "ok": true,
+                "true_bits": 2.7998
+              },
+              {
+                "depth": 0.5,
+                "ok": true,
+                "true_bits": 2.7998
+              },
+              {
+                "depth": 0.75,
+                "ok": true,
+                "true_bits": 2.7998
+              },
+              {
+                "depth": 0.95,
+                "ok": true,
+                "true_bits": 2.8059
+              }
+            ]
+          },
+          "QJL+CSL": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.8638,
+            "details": [
+              {
+                "depth": 0.05,
+                "ok": true,
+                "true_bits": 2.8626
+              },
+              {
+                "depth": 0.25,
+                "ok": true,
+                "true_bits": 2.8626
+              },
+              {
+                "depth": 0.5,
+                "ok": true,
+                "true_bits": 2.8626
+              },
+              {
+                "depth": 0.75,
+                "ok": true,
+                "true_bits": 2.8626
+              },
+              {
+                "depth": 0.95,
+                "ok": true,
+                "true_bits": 2.8688
+              }
+            ]
+          },
+          "PolarQuant+CSL": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.801,
+            "details": [
+              {
+                "depth": 0.05,
+                "ok": true,
+                "true_bits": 2.7998
+              },
+              {
+                "depth": 0.25,
+                "ok": true,
+                "true_bits": 2.7998
+              },
+              {
+                "depth": 0.5,
+                "ok": true,
+                "true_bits": 2.7998
+              },
+              {
+                "depth": 0.75,
+                "ok": true,
+                "true_bits": 2.8059
+              },
+              {
+                "depth": 0.95,
+                "ok": true,
+                "true_bits": 2.7998
+              }
+            ]
+          }
+        }
+      },
+      "16384": {
+        "bf16": {
+          "acc": 1.0,
+          "hits": "5/5",
+          "details": [
+            {
+              "depth": 0.05,
+              "ok": true
+            },
+            {
+              "depth": 0.25,
+              "ok": true
+            },
+            {
+              "depth": 0.5,
+              "ok": true
+            },
+            {
+              "depth": 0.75,
+              "ok": true
+            },
+            {
+              "depth": 0.95,
+              "ok": true
+            }
+          ]
+        },
+        "geokv": {
+          "GeoKV-BM": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.6903,
+            "avg_ms_per_tok": 96.76,
+            "details": [
+              {
+                "depth": 0.05,
+                "passkey": "334675",
+                "ok": true,
+                "true_bits": 2.6903,
+                "ms_per_tok": 195.31
+              },
+              {
+                "depth": 0.25,
+                "passkey": "342594",
+                "ok": true,
+                "true_bits": 2.6903,
+                "ms_per_tok": 72.03
+              },
+              {
+                "depth": 0.5,
+                "passkey": "350513",
+                "ok": true,
+                "true_bits": 2.6903,
+                "ms_per_tok": 72.46
+              },
+              {
+                "depth": 0.75,
+                "passkey": "358432",
+                "ok": true,
+                "true_bits": 2.6903,
+                "ms_per_tok": 72.17
+              },
+              {
+                "depth": 0.95,
+                "passkey": "366351",
+                "ok": true,
+                "true_bits": 2.6903,
+                "ms_per_tok": 71.85
+              }
+            ]
+          },
+          "GeoKV-BP": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.6906,
+            "avg_ms_per_tok": 159.29,
+            "details": [
+              {
+                "depth": 0.05,
+                "passkey": "334675",
+                "ok": true,
+                "true_bits": 2.6918,
+                "ms_per_tok": 504.28
+              },
+              {
+                "depth": 0.25,
+                "passkey": "342594",
+                "ok": true,
+                "true_bits": 2.6903,
+                "ms_per_tok": 72.89
+              },
+              {
+                "depth": 0.5,
+                "passkey": "350513",
+                "ok": true,
+                "true_bits": 2.6903,
+                "ms_per_tok": 73.21
+              },
+              {
+                "depth": 0.75,
+                "passkey": "358432",
+                "ok": true,
+                "true_bits": 2.6903,
+                "ms_per_tok": 73.13
+              },
+              {
+                "depth": 0.95,
+                "passkey": "366351",
+                "ok": true,
+                "true_bits": 2.6903,
+                "ms_per_tok": 72.94
+              }
+            ]
+          },
+          "GeoKV-VQ_2B": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.1887,
+            "avg_ms_per_tok": 138.47,
+            "details": [
+              {
+                "depth": 0.05,
+                "passkey": "334675",
+                "ok": true,
+                "true_bits": 2.1895,
+                "ms_per_tok": 382.86
+              },
+              {
+                "depth": 0.25,
+                "passkey": "342594",
+                "ok": true,
+                "true_bits": 2.1883,
+                "ms_per_tok": 73.32
+              },
+              {
+                "depth": 0.5,
+                "passkey": "350513",
+                "ok": true,
+                "true_bits": 2.1883,
+                "ms_per_tok": 72.83
+              },
+              {
+                "depth": 0.75,
+                "passkey": "358432",
+                "ok": true,
+                "true_bits": 2.1895,
+                "ms_per_tok": 89.68
+              },
+              {
+                "depth": 0.95,
+                "passkey": "366351",
+                "ok": true,
+                "true_bits": 2.1883,
+                "ms_per_tok": 73.64
+              }
+            ]
+          }
+        },
+        "baselines": {
+          "KIVI-4bit": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 4.6487,
+            "details": [
+              {
+                "depth": 0.05,
+                "ok": true,
+                "true_bits": 4.6477
+              },
+              {
+                "depth": 0.25,
+                "ok": true,
+                "true_bits": 4.6477
+              },
+              {
+                "depth": 0.5,
+                "ok": true,
+                "true_bits": 4.6477
+              },
+              {
+                "depth": 0.75,
+                "ok": true,
+                "true_bits": 4.6502
+              },
+              {
+                "depth": 0.95,
+                "ok": true,
+                "true_bits": 4.6502
+              }
+            ]
+          },
+          "KIVI-2bit+Sinks": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.6691,
+            "details": [
+              {
+                "depth": 0.05,
+                "ok": true,
+                "true_bits": 2.6688
+              },
+              {
+                "depth": 0.25,
+                "ok": true,
+                "true_bits": 2.6703
+              },
+              {
+                "depth": 0.5,
+                "ok": true,
+                "true_bits": 2.6688
+              },
+              {
+                "depth": 0.75,
+                "ok": true,
+                "true_bits": 2.6688
+              },
+              {
+                "depth": 0.95,
+                "ok": true,
+                "true_bits": 2.6688
+              }
+            ]
+          },
+          "TurboQuant-MSE+SL": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.6687,
+            "details": [
+              {
+                "depth": 0.05,
+                "ok": true,
+                "true_bits": 2.6693
+              },
+              {
+                "depth": 0.25,
+                "ok": true,
+                "true_bits": 2.6678
+              },
+              {
+                "depth": 0.5,
+                "ok": true,
+                "true_bits": 2.6678
+              },
+              {
+                "depth": 0.75,
+                "ok": true,
+                "true_bits": 2.6693
+              },
+              {
+                "depth": 0.95,
+                "ok": true,
+                "true_bits": 2.6693
+              }
+            ]
+          },
+          "TurboQuant-MSE+CSL": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.6697,
+            "details": [
+              {
+                "depth": 0.05,
+                "ok": true,
+                "true_bits": 2.6703
+              },
+              {
+                "depth": 0.25,
+                "ok": true,
+                "true_bits": 2.6703
+              },
+              {
+                "depth": 0.5,
+                "ok": true,
+                "true_bits": 2.6688
+              },
+              {
+                "depth": 0.75,
+                "ok": true,
+                "true_bits": 2.6688
+              },
+              {
+                "depth": 0.95,
+                "ok": true,
+                "true_bits": 2.6703
+              }
+            ]
+          },
+          "QJL+CSL": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.7317,
+            "details": [
+              {
+                "depth": 0.05,
+                "ok": true,
+                "true_bits": 2.7314
+              },
+              {
+                "depth": 0.25,
+                "ok": true,
+                "true_bits": 2.7314
+              },
+              {
+                "depth": 0.5,
+                "ok": true,
+                "true_bits": 2.7314
+              },
+              {
+                "depth": 0.75,
+                "ok": true,
+                "true_bits": 2.7314
+              },
+              {
+                "depth": 0.95,
+                "ok": true,
+                "true_bits": 2.7329
+              }
+            ]
+          },
+          "PolarQuant+CSL": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.6694,
+            "details": [
+              {
+                "depth": 0.05,
+                "ok": true,
+                "true_bits": 2.6703
+              },
+              {
+                "depth": 0.25,
+                "ok": true,
+                "true_bits": 2.6688
+              },
+              {
+                "depth": 0.5,
+                "ok": true,
+                "true_bits": 2.6688
+              },
+              {
+                "depth": 0.75,
+                "ok": true,
+                "true_bits": 2.6688
+              },
+              {
+                "depth": 0.95,
+                "ok": true,
+                "true_bits": 2.6703
+              }
+            ]
+          }
+        }
+      },
+      "32768": {
+        "bf16": {
+          "acc": null,
+          "hits": "OOM/skipped",
+          "details": []
+        },
+        "geokv": {
+          "GeoKV-BM": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.6578,
+            "avg_ms_per_tok": 94.04,
+            "details": [
+              {
+                "depth": 0.05,
+                "passkey": "351059",
+                "ok": true,
+                "true_bits": 2.6584,
+                "ms_per_tok": 173.78
+              },
+              {
+                "depth": 0.25,
+                "passkey": "358978",
+                "ok": true,
+                "true_bits": 2.6577,
+                "ms_per_tok": 74.1
+              },
+              {
+                "depth": 0.5,
+                "passkey": "366897",
+                "ok": true,
+                "true_bits": 2.6577,
+                "ms_per_tok": 74.21
+              },
+              {
+                "depth": 0.75,
+                "passkey": "374816",
+                "ok": true,
+                "true_bits": 2.6577,
+                "ms_per_tok": 73.85
+              },
+              {
+                "depth": 0.95,
+                "passkey": "382735",
+                "ok": true,
+                "true_bits": 2.6577,
+                "ms_per_tok": 74.24
+              }
+            ]
+          },
+          "GeoKV-BP": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.6578,
+            "avg_ms_per_tok": 94.94,
+            "details": [
+              {
+                "depth": 0.05,
+                "passkey": "351059",
+                "ok": true,
+                "true_bits": 2.6584,
+                "ms_per_tok": 174.69
+              },
+              {
+                "depth": 0.25,
+                "passkey": "358978",
+                "ok": true,
+                "true_bits": 2.6577,
+                "ms_per_tok": 75.26
+              },
+              {
+                "depth": 0.5,
+                "passkey": "366897",
+                "ok": true,
+                "true_bits": 2.6577,
+                "ms_per_tok": 74.68
+              },
+              {
+                "depth": 0.75,
+                "passkey": "374816",
+                "ok": true,
+                "true_bits": 2.6577,
+                "ms_per_tok": 75.15
+              },
+              {
+                "depth": 0.95,
+                "passkey": "382735",
+                "ok": true,
+                "true_bits": 2.6577,
+                "ms_per_tok": 74.91
+              }
+            ]
+          },
+          "GeoKV-VQ_2B": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.1568,
+            "avg_ms_per_tok": 89.33,
+            "details": [
+              {
+                "depth": 0.05,
+                "passkey": "351059",
+                "ok": true,
+                "true_bits": 2.1572,
+                "ms_per_tok": 146.85
+              },
+              {
+                "depth": 0.25,
+                "passkey": "358978",
+                "ok": true,
+                "true_bits": 2.1566,
+                "ms_per_tok": 74.75
+              },
+              {
+                "depth": 0.5,
+                "passkey": "366897",
+                "ok": true,
+                "true_bits": 2.1566,
+                "ms_per_tok": 74.89
+              },
+              {
+                "depth": 0.75,
+                "passkey": "374816",
+                "ok": true,
+                "true_bits": 2.1566,
+                "ms_per_tok": 75.01
+              },
+              {
+                "depth": 0.95,
+                "passkey": "382735",
+                "ok": true,
+                "true_bits": 2.1566,
+                "ms_per_tok": 75.13
+              }
+            ]
+          }
+        },
+        "baselines": {
+          "KIVI-4bit": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 4.5749,
+            "details": [
+              {
+                "depth": 0.05,
+                "ok": true,
+                "true_bits": 4.5751
+              },
+              {
+                "depth": 0.25,
+                "ok": true,
+                "true_bits": 4.5751
+              },
+              {
+                "depth": 0.5,
+                "ok": true,
+                "true_bits": 4.5739
+              },
+              {
+                "depth": 0.75,
+                "ok": true,
+                "true_bits": 4.5751
+              },
+              {
+                "depth": 0.95,
+                "ok": true,
+                "true_bits": 4.5751
+              }
+            ]
+          },
+          "KIVI-2bit+Sinks": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.5849,
+            "details": [
+              {
+                "depth": 0.05,
+                "ok": true,
+                "true_bits": 2.5851
+              },
+              {
+                "depth": 0.25,
+                "ok": true,
+                "true_bits": 2.5844
+              },
+              {
+                "depth": 0.5,
+                "ok": true,
+                "true_bits": 2.5844
+              },
+              {
+                "depth": 0.75,
+                "ok": true,
+                "true_bits": 2.5851
+              },
+              {
+                "depth": 0.95,
+                "ok": true,
+                "true_bits": 2.5851
+              }
+            ]
+          },
+          "TurboQuant-MSE+SL": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.6471,
+            "details": [
+              {
+                "depth": 0.05,
+                "ok": true,
+                "true_bits": 2.6471
+              },
+              {
+                "depth": 0.25,
+                "ok": true,
+                "true_bits": 2.6471
+              },
+              {
+                "depth": 0.5,
+                "ok": true,
+                "true_bits": 2.6471
+              },
+              {
+                "depth": 0.75,
+                "ok": true,
+                "true_bits": 2.6471
+              },
+              {
+                "depth": 0.95,
+                "ok": true,
+                "true_bits": 2.6471
+              }
+            ]
+          },
+          "TurboQuant-MSE+CSL": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.6475,
+            "details": [
+              {
+                "depth": 0.05,
+                "ok": true,
+                "true_bits": 2.6476
+              },
+              {
+                "depth": 0.25,
+                "ok": true,
+                "true_bits": 2.6476
+              },
+              {
+                "depth": 0.5,
+                "ok": true,
+                "true_bits": 2.6469
+              },
+              {
+                "depth": 0.75,
+                "ok": true,
+                "true_bits": 2.6476
+              },
+              {
+                "depth": 0.95,
+                "ok": true,
+                "true_bits": 2.6476
+              }
+            ]
+          },
+          "QJL+CSL": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.7095,
+            "details": [
+              {
+                "depth": 0.05,
+                "ok": true,
+                "true_bits": 2.7098
+              },
+              {
+                "depth": 0.25,
+                "ok": true,
+                "true_bits": 2.7094
+              },
+              {
+                "depth": 0.5,
+                "ok": true,
+                "true_bits": 2.7094
+              },
+              {
+                "depth": 0.75,
+                "ok": true,
+                "true_bits": 2.7094
+              },
+              {
+                "depth": 0.95,
+                "ok": true,
+                "true_bits": 2.7094
+              }
+            ]
+          },
+          "PolarQuant+CSL": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.6472,
+            "details": [
+              {
+                "depth": 0.05,
+                "ok": true,
+                "true_bits": 2.6469
+              },
+              {
+                "depth": 0.25,
+                "ok": true,
+                "true_bits": 2.6476
+              },
+              {
+                "depth": 0.5,
+                "ok": true,
+                "true_bits": 2.6469
+              },
+              {
+                "depth": 0.75,
+                "ok": true,
+                "true_bits": 2.6476
+              },
+              {
+                "depth": 0.95,
+                "ok": true,
+                "true_bits": 2.6469
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "reasoning_and_multineedle": {
+    "BF16-Exact": {
+      "multineedle_hits": "6/6",
+      "multineedle_acc": 1.0,
+      "cot_hits": "3/8",
+      "cot_acc": 0.375,
+      "avg_true_bits_5k": 16.0
+    },
+    "GeoKV-BM": {
+      "multineedle_hits": "6/6",
+      "multineedle_acc": 1.0,
+      "cot_hits": "6/8",
+      "cot_acc": 0.75,
+      "avg_true_bits_5k": 2.8819
+    },
+    "GeoKV-BP": {
+      "multineedle_hits": "6/6",
+      "multineedle_acc": 1.0,
+      "cot_hits": "4/8",
+      "cot_acc": 0.5,
+      "avg_true_bits_5k": 2.882
+    },
+    "GeoKV-VQ_2B": {
+      "multineedle_hits": "6/6",
+      "multineedle_acc": 1.0,
+      "cot_hits": "6/8",
+      "cot_acc": 0.75,
+      "avg_true_bits_5k": 2.3685
+    },
+    "KIVI-4bit": {
+      "multineedle_hits": "6/6",
+      "multineedle_acc": 1.0,
+      "cot_hits": "3/8",
+      "cot_acc": 0.375,
+      "avg_true_bits_5k": 5.152
+    },
+    "KIVI-2bit+Sinks": {
+      "multineedle_hits": "6/6",
+      "multineedle_acc": 1.0,
+      "cot_hits": "7/8",
+      "cot_acc": 0.875,
+      "avg_true_bits_5k": 3.2501
+    },
+    "TurboQuant-MSE+SL": {
+      "multineedle_hits": "6/6",
+      "multineedle_acc": 1.0,
+      "cot_hits": "1/8",
+      "cot_acc": 0.125,
+      "avg_true_bits_5k": 2.8205
+    },
+    "TurboQuant-MSE+CSL": {
+      "multineedle_hits": "6/6",
+      "multineedle_acc": 1.0,
+      "cot_hits": "5/8",
+      "cot_acc": 0.625,
+      "avg_true_bits_5k": 2.8251
+    },
+    "QJL+CSL": {
+      "multineedle_hits": "6/6",
+      "multineedle_acc": 1.0,
+      "cot_hits": "5/8",
+      "cot_acc": 0.625,
+      "avg_true_bits_5k": 2.8886
+    },
+    "PolarQuant+CSL": {
+      "multineedle_hits": "6/6",
+      "multineedle_acc": 1.0,
+      "cot_hits": "6/8",
+      "cot_acc": 0.75,
+      "avg_true_bits_5k": 2.8214
+    }
+  }
+}
