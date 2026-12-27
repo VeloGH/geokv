@@ -1,11 +1,14 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "geokv"
 version = "0.1.0"
 description = "GeoKV: Sub-3-Bit Geometric Preconditioned Vector-Quantized KV-Cache with Fused Split-KV Triton Decode Kernels"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
@@ -18,7 +21,7 @@ gpu = [
     "triton>=2.3",
 ]
 eval = [
-    "transformers>=4.45",
+    "transformers>=4.48",
     "accelerate>=0.34",
     "datasets>=2.20",
 ]
@@ -29,6 +32,9 @@ dev = [
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["geokv*"]
+
+[tool.setuptools.package-data]
+geokv = ["assets/*.npz"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
