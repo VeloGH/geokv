@@ -1016,40 +1016,81 @@ def _geokv_stage2_fused_epilogue_kernel(
 
     if HAS_QUANT:
         plse_base = Part_LSE_ptr + pid_bh * stride_plse_bh
-        po_base = Part_O_ptr + pid_bh * stride_po_bh + offs_g[:, None] * stride_po_g + offs_d[None, :]
+        po_base = Part_O_ptr + pid_bh * stride_po_bh + offs_g[:, None] * stride_po_g
+        om_base = Out_mat_ptr + (pid_bh * stride_om_bh if PER_HEAD_OUT_MAT else 0)
 
         m_max = tl.full([G_PAD], -float("inf"), dtype=tl.float32)
         for s in range(NUM_SPLITS):
             lse_s = tl.load(plse_base + s * stride_plse_s + offs_g, mask=mask_g, other=-float("inf"))
             m_max = tl.maximum(m_max, lse_s)
 
-        o_acc = tl.zeros([G_PAD, D_PAD], dtype=tl.float32)
-        denom = tl.zeros([G_PAD], dtype=tl.float32)
-        for s in range(NUM_SPLITS):
-            lse_s = tl.load(plse_base + s * stride_plse_s + offs_g, mask=mask_g, other=-float("inf"))
-            valid = lse_s > -1e30
-            diff_s = tl.where(valid, lse_s - m_max, -1e30)
-            w = tl.where(valid, tl.exp(diff_s), 0.0)
-            o_s = tl.load(po_base + s * stride_po_s, mask=mask_gd & valid[:, None], other=0.0)
-            o_acc += tl.where(valid[:, None], w[:, None] * o_s, 0.0)
-            denom += w
+        if D_PAD <= 128:
+            o_acc = tl.zeros([G_PAD, D_PAD], dtype=tl.float32)
+            denom = tl.zeros([G_PAD], dtype=tl.float32)
+            for s in range(NUM_SPLITS):
+                lse_s = tl.load(plse_base + s * stride_plse_s + offs_g, mask=mask_g, other=-float("inf"))
+                valid = lse_s > -1e30
+                diff_s = tl.where(valid, lse_s - m_max, -1e30)
+                w = tl.where(valid, tl.exp(diff_s), 0.0)
+                o_s = tl.load(
+                    po_base + s * stride_po_s + offs_d[None, :],
+                    mask=mask_gd & valid[:, None],
+                    other=0.0,
+                )
+                o_acc += tl.where(valid[:, None], w[:, None] * o_s, 0.0)
+                denom += w
 
-        inv_denom = tl.where(denom > 0.0, 1.0 / denom, 0.0)
-        o_rot = o_acc * inv_denom[:, None]
-        lse_q = tl.where(denom > 0.0, m_max + tl.log(denom), -float("inf"))
+            inv_denom = tl.where(denom > 0.0, 1.0 / denom, 0.0)
+            o_rot = o_acc * inv_denom[:, None]
+            lse_q = tl.where(denom > 0.0, m_max + tl.log(denom), -float("inf"))
+
+            om_tile = tl.load(
+                om_base + offs_d[:, None] * stride_om_row + offs_d[None, :] * stride_om_col,
+                mask=mask_d[:, None] & mask_d[None, :],
+                other=0.0,
+            ).to(tl.bfloat16)
+            o_q = tl.dot(o_rot.to(tl.bfloat16), om_tile)
+        else:
+            # K-tiled inverse rotation for D_PAD > 128 (e.g., D=160, 192, 256):
+            # keeps shared memory <= 36 KiB (well below sm_86/sm_89 99 KiB limit!).
+            denom = tl.zeros([G_PAD], dtype=tl.float32)
+            for s in range(NUM_SPLITS):
+                lse_s = tl.load(plse_base + s * stride_plse_s + offs_g, mask=mask_g, other=-float("inf"))
+                valid = lse_s > -1e30
+                diff_s = tl.where(valid, lse_s - m_max, -1e30)
+                denom += tl.where(valid, tl.exp(diff_s), 0.0)
+
+            inv_denom = tl.where(denom > 0.0, 1.0 / denom, 0.0)
+            lse_q = tl.where(denom > 0.0, m_max + tl.log(denom), -float("inf"))
+
+            o_q = tl.zeros([G_PAD, D_PAD], dtype=tl.float32)
+            for k0 in range(0, D_PAD, 64):
+                offs_k = k0 + tl.arange(0, 64)
+                mask_k = offs_k < D
+                o_acc_k = tl.zeros([G_PAD, 64], dtype=tl.float32)
+                for s in range(NUM_SPLITS):
+                    lse_s = tl.load(plse_base + s * stride_plse_s + offs_g, mask=mask_g, other=-float("inf"))
+                    valid = lse_s > -1e30
+                    diff_s = tl.where(valid, lse_s - m_max, -1e30)
+                    w = tl.where(valid, tl.exp(diff_s), 0.0)
+                    o_sk = tl.load(
+                        po_base + s * stride_po_s + offs_k[None, :],
+                        mask=mask_g[:, None] & mask_k[None, :] & valid[:, None],
+                        other=0.0,
+                    )
+                    o_acc_k += tl.where(valid[:, None], w[:, None] * o_sk, 0.0)
+                o_rot_k = (o_acc_k * inv_denom[:, None]).to(tl.bfloat16)
+                om_k = tl.load(
+                    om_base + offs_k[:, None] * stride_om_row + offs_d[None, :] * stride_om_col,
+                    mask=mask_k[:, None] & mask_d[None, :],
+                    other=0.0,
+                ).to(tl.bfloat16)
+                o_q += tl.dot(o_rot_k, om_k)
 
         if HAS_MU_K:
             muk = tl.load(Mu_k_ptr + pid_bh * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
             c_k = tl.sum(q.to(tl.float32) * muk[None, :], axis=1) * sm_scale
             lse_q = tl.where(denom > 0.0, lse_q + c_k, -float("inf"))
-
-        om_base = Out_mat_ptr + (pid_bh * stride_om_bh if PER_HEAD_OUT_MAT else 0)
-        om_tile = tl.load(
-            om_base + offs_d[:, None] * stride_om_row + offs_d[None, :] * stride_om_col,
-            mask=mask_d[:, None] & mask_d[None, :],
-            other=0.0,
-        ).to(tl.bfloat16)
-        o_q = tl.dot(o_rot.to(tl.bfloat16), om_tile)
 
         if HAS_S_V:
             sv = tl.load(S_v_ptr + pid_bh * D + offs_d, mask=mask_d, other=1.0).to(tl.float32)

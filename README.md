@@ -236,10 +236,43 @@ Measured across all 21 shapes (`L = 8K–128K`, `B = 1–16`) against PyTorch's 
 
 ---
 
+## GeoKV-L4: 2-Tier Sub-3-Bit CUDA + NVMe Direct-I/O & Persistent Cold Sessions (`geokv/l4/`)
+
+**GeoKV-L4** extends `GeoKV v1` with an opt-in 2-tier CUDA + NVMe virtual attention engine (`geokv/l4/`) that preserves **100% dense GPU `GeoKV v1` behavior in Tier 1** (`0.0` logit diff, `0 B` NVMe I/O) and seamlessly spills older `B=16` packed GeoKV blocks directly to NVMe in Tier 2 with **zero re-quantization / zero repacking** (`.gblk == GPU Triton tile`) and strict mathematical disjointness across `[BF16 sinks | NVMe cold blocks | GPU hot ring | BF16 local window]`.
+
+### 1. Real-LLM `CR-Box` Indexing Proof (`benchmarks/results/dcbox_real_llm_proof.json`)
+
+Evaluated across **`20,367,360` real `(query, block)` pairs** extracted from `Qwen/Qwen2.5-3B-Instruct`, `unsloth/Llama-3.2-3B-Instruct`, and `Qwen/Qwen2.5-1.5B-Instruct` at `16K` context (`1,024`-token dual-channel UB+Midpoint budget = `93.7%` block pruning). Empirically, dense Haar rotation *hurts* `DC-Box` on real post-RoPE keys (`-5.4%p` to `-20.0%p`) by mixing RoPE frequencies — so `GeoKV-L4` decouples the wire formats: `.gblk` stays in Haar-rotated `2.625 b/e` GeoKV space while `.box` (`crbox_i8_u4`, `196 B/blk`, `1.33×` smaller than raw `int8` `260 B`) stays in centered coordinate-aligned space (`k - mu_K`, zero query rotation):
+
+| Method (`1,024`-tok Dual-Channel Budget) | Block / Wire | UB Violations (`20.37M` pairs) | `Qwen2.5-3B` Top-1 / Needle | `Llama-3.2-3B` Top-1 / Needle | `Qwen2.5-1.5B` Top-1 / Needle |
+|---|---:|---:|---:|---:|---:|
+| `hkv_raw_uncentered_i8` *(baseline)* | `B=16` / `260 B` | `0` (`0.000%`) | `95.28%` / `91.52%` | `91.71%` / `95.27%` | `92.23%` / `91.27%` |
+| `centered_raw_i8` | `B=16` / `260 B` | `0` (`0.000%`) | `95.52%` / `91.46%` | `91.75%` / `95.70%` | `93.40%` / `91.75%` |
+| **`crbox_i8_u4` (`geobox_cr_i8_u4_noball`, ours)** | **`B=16` / `196 B`** | **`0` (`0.000%`)** | **`96.01%` / `92.10%`** | **`91.68%` / `95.84%`** | **`92.93%` / `91.89%`** |
+| `centered_haar_i8` *(falsified)* | `B=16` / `260 B` | `0` (`0.000%`) | `78.65%` / `80.87%` | `79.03%` / `83.40%` | `91.38%` / `89.15%` |
+| `centered_raw_i8_B64` *(large page)* | `B=64` / `260 B` | `0` (`0.000%`) | `79.46%` / `78.24%` | `76.77%` / `80.25%` | `79.73%` / `72.64%` |
+
+### 2. Verified `GeoKV-L4` Kernel, Direct-I/O & Real-LLM E2E Receipts (RTX 3060 12 GB + Samsung 970 EVO Plus NVMe)
+
+- **Fused Triton `CR-Box` Scan, Paged Stage-1 & Direct-I/O ([benchmarks/results/l4_kernel_bench_rtx3060.json](benchmarks/results/l4_kernel_bench_rtx3060.json)):**
+  - TensorCore Triton `crbox_i8_u4` GPU scan (`0` UB violations, starvation-free Per-Head Rank-Interleaved Round-Robin GQA merge): **`39.1 us/layer`** (`1.10 ms` / 28L) at `64K`, **`134.5 us/layer`** (`3.77 ms` / 28L) at `128K`, **`146.7 us/layer`** (`4.11 ms` / 28L) at `256K`.
+  - Paged GeoKV Stage-1 (`geokv/l4/paged_stage1.py`, all 5 codecs, `D=64..256`, `HAS_MASK` disjointness): **`4.82×–7.27×`** faster than BF16 SDPA at `4K` active tokens (`bm` `5.30×`, `bp` `5.53×`, `vq` `5.08×`, `vq8` `7.27×`, `vq_2b` `4.82×`).
+  - Single-FD Cross-Platform Direct-I/O (`geokv/l4/nvme_io.py`): Win32 `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` QD=48 verified active (`1.000×` streaming spill disk ratio; Linux `O_DIRECT`/`posix_fadvise`, macOS `F_NOCACHE`, Copy-on-Write cold sessions).
+- **Real-LLM E2E Verification ([benchmarks/results/geokv_l4_llama32_3b_rtx3060.json](benchmarks/results/geokv_l4_llama32_3b_rtx3060.json), [benchmarks/results/geokv_l4_qwen25_15b_rtx3060.json](benchmarks/results/geokv_l4_qwen25_15b_rtx3060.json)):**
+  - **Tier-1 Zero Regression (4K WikiText-2):** `max_logit_diff = 0.0`, identical PPL (`21.97318` on `Llama-3.2-3B`, `17.37261` on `Qwen2.5-1.5B`), and `0 B` NVMe I/O.
+  - **Tier-2 16K WikiText-2 PPL (`Llama-3.2-3B`, `18.75%` active tokens):** BF16 `8.253`, GeoKV v1 Dense `9.092` (`+10.17%`), **`GeoKV-L4` `8.477` (`+2.71%`, `KL=0.0335`, `16.8×` GPU compression)**.
+  - **Batched `B=2` Mixed-Tier Left-Padded `model.generate()`:** Request 0 stays 100% GPU Tier-1 (`0` cold blocks, 100% token-for-token match with BF16) while Request 1 retrieves its cold NVMe needle (`849201`).
+  - **65,536-Token Cold Session on a 12 GB RTX 3060 (`Llama-3.2-3B`, where BF16 KV = `7.00 GiB` + `5.98 GiB` weights = `12.98 GiB` -> BF16 OOMs):**
+    - Layerwise Flash Prefill (`geokv/l4/layerwise_prefill.py`): `134.2s` at `7.02 GiB` peak VRAM (`488.4 tok/s`).
+    - `save_session()`: `222.8 ms`, `1.38 GiB` total on disk (`5.39×` vs BF16).
+    - Cold-resumed HuggingFace `model.generate()` retrieves `ALPHA-10 = 944797` at 5% depth in both `gpu` index residency (`316.3 MiB` GPU KV = **`22.7×`**, `1.11 MiB` pinned host) and strict `O(1)` `nvme_stream` residency (**`73.2 MiB` GPU KV = `98.0×`**, **`183.3 ms`** median cold open, `6.13 tok/s`).
+
+---
+
 ## Reproducibility & Benchmark Commands
 
 ```bash
-# 1. Full local CPU + GPU + SOTA baseline + HuggingFace integration test suite (1,037 tests)
+# 1. Full local CPU + GPU + SOTA baseline + GeoKV-L4 + HuggingFace test suite (1,159 tests)
 pytest -q
 
 # 2. Standalone fused Triton decode vs fastest PyTorch BF16 SDPA benchmark (all 4 codecs, 21 shapes)
@@ -254,8 +287,14 @@ python benchmarks/eval_real_llm.py --model NousResearch/Meta-Llama-3.1-8B-Instru
   --niah-lengths 4096,16384,32768 --e2e-configs 1x4096,1x16384,1x32768,4x8192,8x4096 \
   --resume --out benchmarks/results/llm_eval_llama31_8b_l4.json
 
-# 4. All-in-one cloud GPU runner (auto-adapts chunk sizes & VRAM guards for A100 40/80GB, L4 24GB, or G4)
+# 4. GeoKV-L4 indexing math proof, kernel/NVMe Direct-I/O bench, and 64K cold-session E2E bench
+python benchmarks/bench_dcbox_real_llm.py --out benchmarks/results/dcbox_real_llm_proof.json
+python benchmarks/bench_l4_kernels.py --out benchmarks/results/l4_kernel_bench_rtx3060.json
+python benchmarks/bench_l4_e2e.py --model unsloth/Llama-3.2-3B-Instruct --ultra-lengths 65536 \
+  --out benchmarks/results/geokv_l4_llama32_3b_rtx3060.json
+
+# 5. All-in-one cloud GPU runner (auto-adapts chunk sizes & VRAM guards for A100 40/80GB, L4 24GB, or G4)
 COLAB_MODEL=Qwen/Qwen2.5-7B-Instruct python benchmarks/colab_run_gpu_suite.py
 ```
 
-*Saved receipt inventory (`benchmarks/results/`): `kernel_bench_l4.json`, `llm_eval_qwen25_7b_l4.json`, `llm_eval_llama31_8b_l4.json` (collected on an NVIDIA L4 runtime via `colab-mcp`; note `google-colab-cli`'s `/tun/m/assign` endpoint currently exhibits an upstream HTTP 503 timeout on high-tier GPUs), plus `kernel_bench_rtx3060.json`, `llm_eval_qwen25_15b_rtx3060.json`, and `llm_eval_qwen25_3b_rtx3060.json`.*
+*Saved receipt inventory (`benchmarks/results/`): Cloud NVIDIA L4 (`kernel_bench_l4.json`, `llm_eval_qwen25_7b_l4.json`, `llm_eval_llama31_8b_l4.json` collected via `colab-mcp`), local RTX 3060 `GeoKV v1` (`kernel_bench_rtx3060.json`, `llm_eval_qwen25_15b_rtx3060.json`, `llm_eval_qwen25_3b_rtx3060.json`), and local RTX 3060 `GeoKV-L4` (`dcbox_real_llm_proof.json`, `l4_kernel_bench_rtx3060.json`, `geokv_l4_llama32_3b_rtx3060.json`, `geokv_l4_qwen25_15b_rtx3060.json`).*

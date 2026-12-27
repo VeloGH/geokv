@@ -584,3 +584,60 @@ def test_gpu_direct_dispatch_cache_streaming_unaligned_and_cudagraph(codec: str)
     torch.cuda.synchronize()
     assert torch.equal(out_cg, o_step), f"CUDA Graph direct-dispatch mismatch for {codec}!"
 
+
+@pytest.mark.parametrize("head_dim", [160, 192, 256])
+@pytest.mark.parametrize("codec", ["bm", "bp", "vq", "vq8", "vq_2b"])
+def test_gpu_head_dim_gt_128_no_shared_mem_oor(head_dim: int, codec: str) -> None:
+    """Regression test: K-tiled Stage-2 inverse rotation prevents shared-memory OutOfResources
+    for D in {160, 192, 256} (e.g. Gemma-2/3 D=256) on sm_86/sm_89 GPUs (<101 KiB shmem)."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(2026 + head_dim)
+    b, h_kv, g, seq_len = 1, 2, 2, 160
+    cfg = GeoKVConfig(codec=codec, precond_mode="none")  # type: ignore[arg-type]
+    cache = GeoKVLayerCache(b, h_kv, head_dim, cfg, device)
+    k = torch.randn((b, h_kv, seq_len, head_dim), device=device, dtype=torch.bfloat16)
+    v = torch.randn((b, h_kv, seq_len, head_dim), device=device, dtype=torch.bfloat16)
+    q = torch.randn((b, h_kv * g, 1, head_dim), device=device, dtype=torch.bfloat16)
+    cache.append(k, v)
+    out = cache.decode_attention(q)
+    assert torch.isfinite(out).all()
+    kd, vd = cache.dequantize_all_bf16()
+    ref = torch.nn.functional.scaled_dot_product_attention(q, kd, vd, enable_gqa=True)
+    cos = float(torch.nn.functional.cosine_similarity(out.float().flatten(), ref.float().flatten(), dim=0))
+    assert cos > 0.999, f"D={head_dim} codec={codec}: Stage-2 parity cos={cos:.6f}"
+
+
+def test_gpu_left_padded_sink_size_zero_no_pad_poisoning() -> None:
+    """Regression test: left-padded B > 1 with sink_size == 0 must fit mu_k/mu_v strictly
+    over non-pad tokens (never poisoned by extreme pad values)."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(404)
+    b, h_kv, g, d, seq_len = 2, 2, 4, 128, 320
+    pad0 = 213
+    k = torch.randn((b, h_kv, seq_len, d), device=device, dtype=torch.bfloat16)
+    v = torch.randn((b, h_kv, seq_len, d), device=device, dtype=torch.bfloat16)
+    k[0, :, :pad0, :] = 30.0
+    v[0, :, :pad0, :] = -50.0
+    pad_lens = torch.tensor([pad0, 0], device=device, dtype=torch.int32)
+
+    cfg = GeoKVConfig(codec="bm", sink_size=0, local_window=32, flush_block=16)
+    cache = GeoKVLayerCache(b, h_kv, d, cfg, device)
+    cache.append(k, v, pad_lens=pad_lens)
+    assert cache.transform is not None and cache.transform.mu_k is not None and cache.transform.mu_v is not None
+    # Clean mu_k/mu_v norms for batch 0 should be O(1), NOT O(250-425) from pad poisoning!
+    assert float(cache.transform.mu_k[0].float().norm()) < 5.0
+    assert float(cache.transform.mu_v[0].float().norm()) < 5.0
+
+    q = torch.randn((b, h_kv * g, 1, d), device=device, dtype=torch.bfloat16)
+    am = torch.zeros((b, 1, 1, seq_len), device=device, dtype=torch.bfloat16)
+    am[0, :, :, :pad0] = -1e4
+    bf16_out = torch.nn.functional.scaled_dot_product_attention(
+        q, k.repeat_interleave(g, 1), v.repeat_interleave(g, 1), attn_mask=am
+    )
+    out = cache.decode_attention(q, pad_lens=pad_lens)
+    for bi in range(b):
+        cos = float(torch.nn.functional.cosine_similarity(out[bi].float().flatten(), bf16_out[bi].float().flatten(), dim=0))
+        max_err = float((out[bi].float() - bf16_out[bi].float()).abs().max())
+        assert cos > 0.92 and max_err < 1.0, f"batch={bi}: cos={cos:.5f}, max_err={max_err:.4f}"
+
+

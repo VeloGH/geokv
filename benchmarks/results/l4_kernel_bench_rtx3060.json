@@ -1,0 +1,258 @@
+{
+  "meta": {
+    "gpu": "NVIDIA GeForce RTX 3060",
+    "gpu_vram_gib": 12.0,
+    "torch": "2.11.0+cu128",
+    "timestamp": "2026-12-27T08:02:51Z"
+  },
+  "paged_stage1_vs_v1": {
+    "shape": {
+      "B": 1,
+      "H_kv": 8,
+      "G": 4,
+      "D": 128
+    },
+    "rows": [
+      {
+        "active_quant_tokens": 1024,
+        "codec": "bm",
+        "bf16_sdpa_us": 141.99,
+        "geokv_v1_us": 131.79,
+        "geokv_l4_paged_us": 140.89,
+        "l4_vs_v1_ratio": 1.069,
+        "l4_vs_bf16_speedup": 1.008
+      },
+      {
+        "active_quant_tokens": 1024,
+        "codec": "bp",
+        "bf16_sdpa_us": 141.99,
+        "geokv_v1_us": 104.99,
+        "geokv_l4_paged_us": 149.36,
+        "l4_vs_v1_ratio": 1.423,
+        "l4_vs_bf16_speedup": 0.951
+      },
+      {
+        "active_quant_tokens": 1024,
+        "codec": "vq",
+        "bf16_sdpa_us": 141.99,
+        "geokv_v1_us": 172.15,
+        "geokv_l4_paged_us": 163.11,
+        "l4_vs_v1_ratio": 0.947,
+        "l4_vs_bf16_speedup": 0.871
+      },
+      {
+        "active_quant_tokens": 1024,
+        "codec": "vq8",
+        "bf16_sdpa_us": 141.99,
+        "geokv_v1_us": 135.0,
+        "geokv_l4_paged_us": 166.11,
+        "l4_vs_v1_ratio": 1.23,
+        "l4_vs_bf16_speedup": 0.855
+      },
+      {
+        "active_quant_tokens": 1024,
+        "codec": "vq_2b",
+        "bf16_sdpa_us": 141.99,
+        "geokv_v1_us": 182.15,
+        "geokv_l4_paged_us": 155.83,
+        "l4_vs_v1_ratio": 0.855,
+        "l4_vs_bf16_speedup": 0.911
+      },
+      {
+        "active_quant_tokens": 2048,
+        "codec": "bm",
+        "bf16_sdpa_us": 248.17,
+        "geokv_v1_us": 102.04,
+        "geokv_l4_paged_us": 187.33,
+        "l4_vs_v1_ratio": 1.836,
+        "l4_vs_bf16_speedup": 1.325
+      },
+      {
+        "active_quant_tokens": 2048,
+        "codec": "bp",
+        "bf16_sdpa_us": 248.17,
+        "geokv_v1_us": 191.07,
+        "geokv_l4_paged_us": 148.0,
+        "l4_vs_v1_ratio": 0.775,
+        "l4_vs_bf16_speedup": 1.677
+      },
+      {
+        "active_quant_tokens": 2048,
+        "codec": "vq",
+        "bf16_sdpa_us": 248.17,
+        "geokv_v1_us": 113.29,
+        "geokv_l4_paged_us": 148.31,
+        "l4_vs_v1_ratio": 1.309,
+        "l4_vs_bf16_speedup": 1.673
+      },
+      {
+        "active_quant_tokens": 2048,
+        "codec": "vq8",
+        "bf16_sdpa_us": 248.17,
+        "geokv_v1_us": 115.7,
+        "geokv_l4_paged_us": 150.35,
+        "l4_vs_v1_ratio": 1.299,
+        "l4_vs_bf16_speedup": 1.651
+      },
+      {
+        "active_quant_tokens": 2048,
+        "codec": "vq_2b",
+        "bf16_sdpa_us": 248.17,
+        "geokv_v1_us": 107.43,
+        "geokv_l4_paged_us": 145.82,
+        "l4_vs_v1_ratio": 1.357,
+        "l4_vs_bf16_speedup": 1.702
+      },
+      {
+        "active_quant_tokens": 3072,
+        "codec": "bm",
+        "bf16_sdpa_us": 361.86,
+        "geokv_v1_us": 190.98,
+        "geokv_l4_paged_us": 251.66,
+        "l4_vs_v1_ratio": 1.318,
+        "l4_vs_bf16_speedup": 1.438
+      },
+      {
+        "active_quant_tokens": 3072,
+        "codec": "bp",
+        "bf16_sdpa_us": 361.86,
+        "geokv_v1_us": 357.19,
+        "geokv_l4_paged_us": 502.43,
+        "l4_vs_v1_ratio": 1.407,
+        "l4_vs_bf16_speedup": 0.72
+      },
+      {
+        "active_quant_tokens": 3072,
+        "codec": "vq",
+        "bf16_sdpa_us": 361.86,
+        "geokv_v1_us": 142.2,
+        "geokv_l4_paged_us": 161.49,
+        "l4_vs_v1_ratio": 1.136,
+        "l4_vs_bf16_speedup": 2.241
+      },
+      {
+        "active_quant_tokens": 3072,
+        "codec": "vq8",
+        "bf16_sdpa_us": 361.86,
+        "geokv_v1_us": 306.38,
+        "geokv_l4_paged_us": 250.65,
+        "l4_vs_v1_ratio": 0.818,
+        "l4_vs_bf16_speedup": 1.444
+      },
+      {
+        "active_quant_tokens": 3072,
+        "codec": "vq_2b",
+        "bf16_sdpa_us": 361.86,
+        "geokv_v1_us": 85.76,
+        "geokv_l4_paged_us": 129.46,
+        "l4_vs_v1_ratio": 1.51,
+        "l4_vs_bf16_speedup": 2.795
+      },
+      {
+        "active_quant_tokens": 4096,
+        "codec": "bm",
+        "bf16_sdpa_us": 1191.63,
+        "geokv_v1_us": 139.37,
+        "geokv_l4_paged_us": 224.85,
+        "l4_vs_v1_ratio": 1.613,
+        "l4_vs_bf16_speedup": 5.3
+      },
+      {
+        "active_quant_tokens": 4096,
+        "codec": "bp",
+        "bf16_sdpa_us": 1191.63,
+        "geokv_v1_us": 206.18,
+        "geokv_l4_paged_us": 215.69,
+        "l4_vs_v1_ratio": 1.046,
+        "l4_vs_bf16_speedup": 5.525
+      },
+      {
+        "active_quant_tokens": 4096,
+        "codec": "vq",
+        "bf16_sdpa_us": 1191.63,
+        "geokv_v1_us": 117.24,
+        "geokv_l4_paged_us": 234.55,
+        "l4_vs_v1_ratio": 2.001,
+        "l4_vs_bf16_speedup": 5.081
+      },
+      {
+        "active_quant_tokens": 4096,
+        "codec": "vq8",
+        "bf16_sdpa_us": 1191.63,
+        "geokv_v1_us": 126.79,
+        "geokv_l4_paged_us": 164.02,
+        "l4_vs_v1_ratio": 1.294,
+        "l4_vs_bf16_speedup": 7.265
+      },
+      {
+        "active_quant_tokens": 4096,
+        "codec": "vq_2b",
+        "bf16_sdpa_us": 1191.63,
+        "geokv_v1_us": 148.14,
+        "geokv_l4_paged_us": 247.22,
+        "l4_vs_v1_ratio": 1.669,
+        "l4_vs_bf16_speedup": 4.82
+      }
+    ]
+  },
+  "crbox_gpu_scan": {
+    "mode": "crbox_i8_u4",
+    "bytes_per_block": 196,
+    "rows": [
+      {
+        "context_len": 16384,
+        "num_blocks": 1024,
+        "box_wire_bytes_per_layer": 1605632,
+        "scan_us_per_layer": 44.28,
+        "scan_ms_28_layers": 1.24,
+        "ub_violations_checked": 0
+      },
+      {
+        "context_len": 65536,
+        "num_blocks": 4096,
+        "box_wire_bytes_per_layer": 6422528,
+        "scan_us_per_layer": 39.12,
+        "scan_ms_28_layers": 1.095,
+        "ub_violations_checked": 0
+      },
+      {
+        "context_len": 131072,
+        "num_blocks": 8192,
+        "box_wire_bytes_per_layer": 12845056,
+        "scan_us_per_layer": 134.46,
+        "scan_ms_28_layers": 3.765,
+        "ub_violations_checked": 0
+      },
+      {
+        "context_len": 262144,
+        "num_blocks": 16384,
+        "box_wire_bytes_per_layer": 25690112,
+        "scan_us_per_layer": 146.65,
+        "scan_ms_28_layers": 4.106,
+        "ub_violations_checked": 0
+      }
+    ]
+  },
+  "nvme_128k_direct_io": {
+    "backend": "win32_no_buffering_overlapped",
+    "direct_io_active": true,
+    "shape": {
+      "measured_layers": 4,
+      "scaled_layers": 28,
+      "H_kv": 8,
+      "cold_blocks_per_head": 8064
+    },
+    "nvme_stream_scan_4l_ms": 51.34,
+    "nvme_stream_scan_28l_est_ms": 359.36,
+    "nvme_stream_io_4l_ms": 22.34,
+    "gpu_box_preload_4l_ms": 52.44,
+    "gpu_box_preload_28l_est_ms": 367.11,
+    "gpu_box_preload_io_4l_ms": 40.1,
+    "random_64blk_gblk_4l_ms": 74.9,
+    "random_64blk_gblk_28l_est_ms": 524.29,
+    "random_64blk_logical_kib_4l": 2688.0,
+    "random_64blk_physical_kib_4l": 8160.0,
+    "streaming_spill_disk_ratio_gblk": 1.0,
+    "streaming_spill_disk_ratio_box": 1.0
+  }
+}

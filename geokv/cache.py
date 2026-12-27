@@ -123,6 +123,7 @@ class GeoKVLayerCache:
 
         self.transform: Optional[LayerTransformTorch] = None
         self._sink_offsets: Optional[torch.Tensor] = None  # [B] int32 for left-padded batches
+        self._pad_lens: Optional[torch.Tensor] = None      # [B] int32 initial left-pad lengths
         self.total_len = 0
         self._dev_idx: int = torch.cuda.current_device() if device.index is None else int(device.index)
         self._sm_count: int = torch.cuda.get_device_properties(device).multi_processor_count
@@ -257,8 +258,9 @@ class GeoKVLayerCache:
             self.expected_total_len = max(expected_total_len, self.expected_total_len or 0)
 
         # Detect left-padded initial prefill so per-batch true attention sinks & clean stats are preserved
+        was_empty = self.total_len == 0
         use_per_batch_sinks = (
-            self.total_len == 0
+            was_empty
             and pad_lens is not None
             and self.sink_cap > 0
             and t >= self.sink_cap
@@ -268,6 +270,8 @@ class GeoKVLayerCache:
         pad_t: Optional[torch.Tensor] = None
         if pad_lens is not None:
             pad_t = pad_lens.to(device=self.device, dtype=torch.int32).contiguous()
+            if was_empty:
+                self._pad_lens = pad_t
 
         idx = 0
         # 1. Fill exact BF16 attention sinks (slots 0..sink_cap-1)
@@ -337,7 +341,15 @@ class GeoKVLayerCache:
             m_v_enc = None
             if self.transform is None:
                 eff_len = max(self.total_len, self.expected_total_len or 0)
-                fit_offsets = pad_t if (pad_t is not None and self._sink_offsets is not None) else None
+                eff_pad = self._pad_lens if self._pad_lens is not None else pad_t
+                if eff_pad is not None:
+                    if self._sink_offsets is not None:
+                        q_first_glob = torch.maximum(eff_pad, self._sink_offsets + self.sink_len)
+                    else:
+                        q_first_glob = eff_pad
+                    fit_offsets: Optional[torch.Tensor] = torch.clamp(q_first_glob - self.sink_len, min=0)
+                else:
+                    fit_offsets = None
                 self.transform, m_k_enc, m_v_enc = fit_layer_transform_torch(
                     k_cat, v_cat, self.config, self.assets, eff_len, q_ref=q_ref,
                     token_start_offsets=fit_offsets,
