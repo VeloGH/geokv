@@ -228,24 +228,26 @@ def bench_tier2_ppl_fidelity(
     torch.cuda.empty_cache()
 
     # 2. GeoKV v1 Dense reference (100% of tokens quantized on GPU, zero eviction!)
+    # Use the EXACT same zero-drift `prefill_layerwise_l4` into Tier 1 (`hot_quant_tokens=prefill_len`,
+    # 0 B NVMe, pure GeoKV v1 delegate) so BF16 vs v1-Dense vs L4-T2 is strictly apples-to-apples!
     cfg_v1 = GeoKVConfig(codec="bm")
-    with geokv_patched(model):
-        c1 = GeoKVHFCache(cfg_v1, num_layers=num_layers, expected_total_len=prefill_len + eval_len)
-        last_v1 = None
-        for s in range(0, prefill_len, 2048):
-            e = min(s + 2048, prefill_len)
-            o = model(pre_ids[:, s:e].to(device), past_key_values=c1, use_cache=True, logits_to_keep=1)
-            last_v1 = o.logits[:, -1:, :].float()
-            del o
-        assert last_v1 is not None
-        lgs_v1 = [last_v1]
-        torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        for i in range(eval_len - 1):
-            o = model(ev_ids[:, i : i + 1], past_key_values=c1, use_cache=True)
-            lgs_v1.append(o.logits.float())
-        torch.cuda.synchronize()
-        dt_v1 = time.perf_counter() - t0
+    v1_l4_cfg = GeoKVL4Config(
+        geokv=cfg_v1,
+        hot_quant_tokens=((prefill_len + eval_len + 64 + 15) // 16) * 16,
+        cold_pool_tokens=16,
+    )
+    with GeoKVL4HFCache(v1_l4_cfg, num_layers=num_layers) as c1:
+        last_v1, _ = prefill_layerwise_l4(model, pre_ids, c1, q_chunk_size=2048)
+        assert c1.layer_caches[0].tier == 1, "Expected pure Tier-1 GeoKV v1 dense cache"
+        lgs_v1 = [last_v1.float()]
+        with geokv_l4_patched(model):
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            for i in range(eval_len - 1):
+                o = model(ev_ids[:, i : i + 1], past_key_values=c1, use_cache=True)
+                lgs_v1.append(o.logits.float())
+            torch.cuda.synchronize()
+            dt_v1 = time.perf_counter() - t0
         logits_v1 = torch.cat(lgs_v1, dim=1)
         v1_ppl = math.exp(float(F.cross_entropy(logits_v1.view(-1, logits_v1.size(-1)), ev_ids.view(-1))))
         ref_gpu = ref_logits_cpu.to(device)
@@ -257,8 +259,10 @@ def bench_tier2_ppl_fidelity(
             )
         )
         v1_top1 = float((logits_v1.argmax(dim=-1) == ref_gpu.argmax(dim=-1)).float().mean().item()) * 100.0
-        v1_mib = c1.measure_allocated_memory().total_bytes / (1024 * 1024)
-        del c1, logits_v1, ref_gpu
+        v1_tel = c1.measure_full_telemetry()
+        assert v1_tel["tier"] == 1 and v1_tel["nvme_bytes"]["total"] == 0
+        v1_mib = v1_tel["gpu_bytes"]["total_mib"]
+        del logits_v1, ref_gpu
     torch.cuda.empty_cache()
 
     # 3. GeoKV-L4 Tier-2 (Layerwise Flash Prefill + CR-Box + NVMe!)
@@ -268,8 +272,6 @@ def bench_tier2_ppl_fidelity(
         cold_pool_tokens=cold_tokens,
         index_mode="crbox_i8_u4",
         index_residency="gpu",
-        refresh_interval=16,
-        adaptive_probe_interval=4,
     )
     with GeoKVL4HFCache(l4_cfg, num_layers=num_layers) as c4:
         lw_last, lw_stats = prefill_layerwise_l4(model, pre_ids, c4, q_chunk_size=2048)
@@ -493,8 +495,6 @@ def bench_ultra_long_niah_and_multifact(
             index_mode="crbox_i8_u4",
             index_residency="auto",
             max_index_gpu_mb=512.0,
-            refresh_interval=16,
-            adaptive_probe_interval=4,
             direct_io=True,
             storage_dir=str(sess_dir),
         )
@@ -512,6 +512,7 @@ def bench_ultra_long_niah_and_multifact(
         del cache
         gc.collect()
         torch.cuda.empty_cache()
+        rss_after_prefill_mb = proc.memory_info().rss / (1024 * 1024)
 
         q_indices = np.linspace(0, n_facts - 1, min(n_query_facts, n_facts), dtype=int).tolist()
         residencies_to_test = ["gpu", "nvme_stream"] if test_nvme_stream_mode else ["gpu"]
@@ -526,16 +527,45 @@ def bench_ultra_long_niah_and_multifact(
             load_times: List[float] = []
             ttft_times: List[float] = []
             decode_tps_list: List[float] = []
-            rss_after_load_mb = 0.0
             last_tel: Dict[str, Any] = {}
             model_generate_e2e_receipt: Optional[Dict[str, Any]] = None
 
-            # In nvme_stream mode, query 3 evenly-spaced facts (5%, 47%, 90%) to keep wall time reasonable
+            # Also measure cold-resume RSS delta in a completely fresh isolated subprocess
+            # so there is zero contamination from prefill CPU allocator arenas!
+            iso_rss_delta_mib: Optional[float] = None
+            try:
+                import subprocess, sys
+                iso_code = (
+                    "import gc, os, psutil, torch\n"
+                    "from geokv.l4 import GeoKVL4HFCache\n"
+                    "proc = psutil.Process(os.getpid())\n"
+                    "gc.collect()\n"
+                    "r0 = proc.memory_info().rss / (1024 * 1024)\n"
+                    f"c, _ = GeoKVL4HFCache.load_session({str(sess_dir)!r}, device='cuda', index_residency={res_mode!r}, direct_io=True, read_only=True)\n"
+                    "r1 = proc.memory_info().rss / (1024 * 1024)\n"
+                    "c.close(cleanup_temp=False)\n"
+                    "del c\n"
+                    "gc.collect()\n"
+                    "r2 = proc.memory_info().rss / (1024 * 1024)\n"
+                    "print(f'{r1 - r0:.2f},{r2 - r0:.2f}')\n"
+                )
+                out_iso = subprocess.check_output([sys.executable, "-c", iso_code], text=True, timeout=60).strip().splitlines()[-1]
+                iso_load_d, iso_close_d = (float(x) for x in out_iso.split(","))
+                iso_rss_delta_mib = round(iso_load_d, 2)
+                iso_post_close_rss_delta_mib: Optional[float] = round(iso_close_d, 2)
+            except Exception:
+                iso_post_close_rss_delta_mib = None
+
+            # In nvme_stream mode, query 6 evenly-spaced facts (or all if <= 6) across 5%..90% depths!
             active_q_indices = (
-                [q_indices[0], q_indices[len(q_indices) // 2], q_indices[-1]]
-                if (res_mode == "nvme_stream" and len(q_indices) > 3)
+                np.linspace(0, n_facts - 1, min(6, len(q_indices)), dtype=int).tolist()
+                if (res_mode == "nvme_stream" and len(q_indices) > 6)
                 else q_indices
             )
+
+            gc.collect()
+            rss_before_load_mb = proc.memory_info().rss / (1024 * 1024)
+            rss_after_load_mb = rss_before_load_mb
 
             for qi_num, fi in enumerate(active_q_indices):
                 name, code, depth, pos = facts[fi]
@@ -547,7 +577,7 @@ def bench_ultra_long_niah_and_multifact(
                     rss_after_load_mb = proc.memory_info().rss / (1024 * 1024)
 
                 q_text = f"\nQuestion: Look up the classified vault entry above. What is the exact 6-digit secret authorization code for Project {name}?\nAnswer: The secret authorization code for Project {name} is"
-                q_ids = tok(q_text, return_tensors="pt").input_ids.to(device)
+                q_ids = tok(q_text, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
                 resumed.reset_decode_telemetry()
 
                 with geokv_l4_patched(model):
@@ -590,6 +620,9 @@ def bench_ultra_long_niah_and_multifact(
                     "ttft_ms": round(ttft_ms, 2),
                     "decode_tok_per_s": round(gen_steps / max(t_d, 1e-6), 2),
                     "peak_decode_vram_mib": round(peak_dec_vram_mib, 1),
+                    "scan_calls": tel["decode_telemetry"]["scan_calls"],
+                    "refresh_io_calls": tel["decode_telemetry"]["refresh_io_calls"],
+                    "adaptive_skips": tel["decode_telemetry"]["adaptive_skips"],
                     "logical_nvme_read_mib": round(tel["decode_telemetry"]["logical_nvme_bytes_read"] / (1024 * 1024), 3),
                     "physical_nvme_read_mib": round(tel["decode_telemetry"]["physical_nvme_bytes_read"] / (1024 * 1024), 3),
                     "h2d_mib": round(tel["decode_telemetry"]["h2d_bytes"] / (1024 * 1024), 3),
@@ -604,7 +637,7 @@ def bench_ultra_long_niah_and_multifact(
                 sess_dir, device="cuda", index_residency=res_mode, direct_io=True, read_only=True
             )
             q0_text = f"\nQuestion: Look up the classified vault entry above. What is the exact 6-digit secret authorization code for Project {name0}?\nAnswer: The secret authorization code for Project {name0} is"
-            q0_ids = tok(q0_text, return_tensors="pt").input_ids.to(device)
+            q0_ids = tok(q0_text, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
             full0_ids = torch.cat([ctx_ids.to(device), q0_ids], dim=1)
             res_gen.reset_decode_telemetry()
             with geokv_l4_patched(model):
@@ -631,7 +664,9 @@ def bench_ultra_long_niah_and_multifact(
             }
             res_gen.close(cleanup_temp=False)
             del res_gen, full0_ids, g_out
+            gc.collect()
             torch.cuda.empty_cache()
+            rss_after_queries_mb = proc.memory_info().rss / (1024 * 1024)
 
             residency_results[res_mode] = {
                 "hits": hits,
@@ -643,7 +678,11 @@ def bench_ultra_long_niah_and_multifact(
                 "gpu_kv_mib": last_tel["gpu_bytes"]["total_mib"],
                 "gpu_compression_vs_bf16": last_tel["gpu_bytes"]["compression_vs_bf16"],
                 "host_pinned_mib": last_tel["host_bytes"]["pinned_mib"],
-                "rss_delta_mib": round(rss_after_load_mb - rss_before_mb, 2),
+                "rss_delta_mib": round(rss_after_load_mb - rss_before_load_mb, 2),
+                "post_queries_rss_delta_mib": round(rss_after_queries_mb - rss_before_load_mb, 2),
+                "isolated_cold_load_rss_delta_mib": iso_rss_delta_mib,
+                "isolated_post_close_rss_delta_mib": iso_post_close_rss_delta_mib,
+                "prefill_rss_delta_mib": round(rss_after_prefill_mb - rss_before_mb, 2),
                 "nvme_backend": last_tel["nvme_bytes"]["io_backend"],
                 "direct_io_active": last_tel["nvme_bytes"]["direct_io_active"],
                 "hf_model_generate_cold_resume": model_generate_e2e_receipt,
@@ -663,13 +702,15 @@ def bench_ultra_long_niah_and_multifact(
         return {
             "context_len": context_len,
             "n_planted_facts": n_facts,
+            "hot_tokens": hot_tokens,
+            "cold_pool_tokens": cold_tokens,
             "codec": codec,
             "yarn_factor": yarn_factor,
             "bf16_kv_gib": round(bf16_kv_gib, 3),
             "model_weights_gib": round(model_weights_gib, 3),
             "bf16_would_oom_on_gpu": (bf16_kv_gib + model_weights_gib + 0.5) > total_vram_gib,
             "prefill_stats": prefill_stats,
-            "save_info": {**save_info, "session_dir": f"<tmp>/{Path(sess_dir).name}"},
+            "save_info": {**save_info, "session_dir": f"<tmp>/{sess_dir.name}"},
             "disk_compression_vs_bf16": pre_save_tel["nvme_bytes"]["compression_vs_bf16"],
             "residencies": residency_results,
         }
@@ -684,7 +725,7 @@ def main() -> None:
     parser.add_argument("--n-facts", type=int, default=30)
     parser.add_argument("--n-query-facts", type=int, default=10)
     parser.add_argument("--hot-tokens", type=int, default=2048)
-    parser.add_argument("--cold-tokens", type=int, default=1024)
+    parser.add_argument("--cold-tokens", type=int, default=1536)
     parser.add_argument("--codec", type=str, default="bm")
     parser.add_argument("--skip-ppl", action="store_true")
     parser.add_argument("--skip-batched", action="store_true")

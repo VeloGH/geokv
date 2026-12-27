@@ -36,28 +36,28 @@ IndexMode = Literal["crbox_i8_u4", "crbox_i8", "geobox_i8_u4_g16", "ball_g16_i8"
 
 
 def fp16_ceil_positive(x: torch.Tensor) -> torch.Tensor:
-    """Smallest positive FP16 >= x (guarantees zero underestimation)."""
-    xf = x.float().clamp(min=0.0)
+    """Smallest positive FP16 >= x (branchless GPU-safe, zero CPU-GPU syncs)."""
+    xf = x.float().clamp(min=0.0, max=65504.0)
     y = xf.to(torch.float16)
-    for _ in range(3):
+    for _ in range(2):
         under = y.float() < xf
-        if not bool(under.any()):
-            break
         u16 = y.view(torch.uint16).to(torch.int32)
-        y = torch.where(under, (u16 + 1).to(torch.uint16).view(torch.float16), y)
+        y_up = (u16 + 1).clamp(max=0x7BFF).to(torch.uint16).view(torch.float16)
+        y = torch.where(under, y_up, y)
     return y
 
 
 def fp16_scale_ceil(amax: torch.Tensor, max_q: float) -> torch.Tensor:
-    """Smallest positive FP16 scale s such that s.float() * max_q >= amax strictly."""
-    raw = (amax.float() / float(max_q)).clamp(min=1e-7)
+    """Smallest positive FP16 scale s such that s.float() * max_q >= amax strictly (zero syncs)."""
+    af = amax.float()
+    raw = (af / float(max_q)).clamp(min=1e-7, max=65504.0)
     s = raw.to(torch.float16)
-    for _ in range(4):
-        under = (s.float() * float(max_q)) < amax.float()
-        if not bool(under.any()):
-            break
+    mq = float(max_q)
+    for _ in range(2):
+        under = (s.float() * mq) < af
         u16 = s.view(torch.uint16).to(torch.int32)
-        s = torch.where(under, (u16 + 1).to(torch.uint16).view(torch.float16), s)
+        s_up = (u16 + 1).clamp(max=0x7BFF).to(torch.uint16).view(torch.float16)
+        s = torch.where(under, s_up, s)
     return s
 
 
@@ -195,18 +195,17 @@ def build_box_wire_torch(
         s_r = fp16_scale_ceil(r_amax, r_qmax - 1e-3)  # [BH, N_blk, 1] fp16
         r_q = torch.ceil(rad_safe / s_r.float()).clamp(0.0, r_qmax).to(torch.uint8)
 
-        # Verify strict non-underestimation elementwise; bump r_q or s_r if needed
+        # Branchless strict non-underestimation verification (ZERO CPU-GPU syncs!)
         r_hat = r_q.float() * s_r.float()
         under = ((c_hat + r_hat) < k_max) | ((c_hat - r_hat) > k_min)
-        if bool(under.any()):
-            qmax_i = int(r_qmax)
-            can_bump = under & (r_q < qmax_i)
-            r_q = torch.where(can_bump, (r_q.to(torch.int16) + 1).to(torch.uint8), r_q)
-            still = under & (~can_bump)
-            if bool(still.any()):
-                blk_u = still.any(dim=-1, keepdim=True)
-                sr_u16 = s_r.view(torch.uint16).to(torch.int32)
-                s_r = torch.where(blk_u, (sr_u16 + 1).to(torch.uint16).view(torch.float16), s_r)
+        qmax_i = int(r_qmax)
+        can_bump = under & (r_q < qmax_i)
+        r_q = torch.where(can_bump, (r_q.to(torch.int16) + 1).to(torch.uint8), r_q)
+        still = under & (~can_bump)
+        blk_u = still.any(dim=-1, keepdim=True)
+        sr_u16 = s_r.view(torch.uint16).to(torch.int32)
+        sr_up = (sr_u16 + 1).clamp(max=0x7BFF).to(torch.uint16).view(torch.float16)
+        s_r = torch.where(blk_u, sr_up, s_r)
 
         if is_u4:
             # Split-half contiguous packing: low nibble = dims 0..D/2-1, high nibble = dims D/2..D-1
@@ -518,6 +517,173 @@ def _merge_per_head_rr_dual_cpu(
     return sel_out, probe_out
 
 
+def _merge_multiquery_spec_cpu(
+    mp_ord_np: np.ndarray,                 # [BH, G, qs] int32 (tokens sorted by MP specificity desc)
+    ub_ord_np: np.ndarray,                 # [BH, G, qs] int32 (tokens sorted by UB specificity desc)
+    mp_i_np: np.ndarray,                   # [BH, G, qs, tok_k] int32
+    ub_i_np: np.ndarray,                   # [BH, G, qs, tok_k] int32
+    ub_last_np: np.ndarray,                # [BH, G, k_cand] int32
+    mp_last_np: np.ndarray,                # [BH, G, k_cand] int32
+    counts_np: np.ndarray,                 # [BH] int32
+    valid_limits_np: Optional[np.ndarray], # [BH] int32 or None
+    k_eff: int,
+    h_kv: int,
+    ub_ratio: float,
+    neighbor_expand: bool = True,
+    eagp_seeds: Optional[Sequence[Sequence[int]]] = None,
+    shared_seeds_np: Optional[np.ndarray] = None,
+    shared_early_seeds: int = 2,
+    mq_frac: float = 0.35,
+    ub_frac: float = 0.45,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Scale-invariant multi-query Top-K block merge with EAGP cross-layer propagation &
+    contiguous boundary neighbor expansion (< 150 us!)."""
+    bh, g, qs = mp_ord_np.shape
+    tok_k = mp_i_np.shape[-1]
+    k_cand = ub_last_np.shape[-1]
+    probe_k = min(8, k_eff)
+    sel_out = np.zeros((bh, k_eff), dtype=np.int32)
+    probe_out = np.zeros((bh, probe_k), dtype=np.int32)
+
+    sym_offs = (0, 1, -1, 2, -2) if neighbor_expand else (0,)
+    fwd_offs = (0, 1, 2, -1) if neighbor_expand else (0,)
+    single_off = (0,)
+
+    for row in range(bh):
+        cnt = int(counts_np[row])
+        if cnt <= 0:
+            continue
+        vlim = int(valid_limits_np[row]) if valid_limits_np is not None else 2147483647
+        bi = row // h_kv
+
+        # Populate adaptive probe from final-token UB rank-interleaved across GQA heads
+        p_seen: set[int] = set()
+        p_list: list[int] = []
+        for r_i in range(k_cand):
+            for gi in range(g):
+                bid = int(ub_last_np[row, gi, r_i])
+                if 0 <= bid < vlim and bid not in p_seen:
+                    p_seen.add(bid)
+                    p_list.append(bid)
+                    if len(p_list) >= probe_k:
+                        break
+            if len(p_list) >= probe_k:
+                break
+        for pi, bid in enumerate(p_list):
+            probe_out[row, pi] = bid
+
+        # Exact dense shortcut for this batch item when all valid blocks fit in cold pool
+        if cnt >= vlim:
+            sel_out[row, :vlim] = np.arange(vlim, dtype=np.int32)
+            continue
+
+        chosen: list[int] = []
+        seen: set[int] = set()
+
+        def _add(bid: int, offs: Tuple[int, ...]) -> bool:
+            for off in offs:
+                nb = bid + off
+                if 0 <= nb < vlim and nb not in seen:
+                    seen.add(nb)
+                    chosen.append(nb)
+                    if len(chosen) >= cnt:
+                        return True
+            return False
+
+        # Tiny cold-pool safeguard (`cnt <= 8`, e.g. cold_pool_tokens=32): guarantee final
+        # prediction token `q[-1]` top UB/MP blocks win before earlier prompt tokens!
+        if cnt <= 8:
+            k_ub_small = max(1, min(cnt, int(round(cnt * ub_ratio))))
+            for r_i in range(k_cand):
+                if len(chosen) >= k_ub_small:
+                    break
+                for gi in range(g):
+                    if _add(int(ub_last_np[row, gi, r_i]), single_off):
+                        break
+                    if len(chosen) >= k_ub_small:
+                        break
+            for r_i in range(k_cand):
+                if len(chosen) >= cnt:
+                    break
+                for gi in range(g):
+                    if _add(int(mp_last_np[row, gi, r_i]), single_off):
+                        break
+            chosen.sort()
+            sel_out[row, : len(chosen)] = chosen
+            continue
+
+        row_eagp = eagp_seeds[bi] if (eagp_seeds is not None and bi < len(eagp_seeds)) else ()
+        has_eagp = len(row_eagp) > 0
+        eff_mq = mq_frac if not has_eagp else max(0.22, mq_frac * 0.85)
+        k_mq = max(1, int(round(cnt * eff_mq)))
+        k_ub_end = min(cnt, k_mq + max(1, int(round(cnt * ub_frac))))
+
+        done = False
+        # Pass 0a: Exact-Attention-Verified Cross-Layer EAGP seeds (symmetric ±2 span!)
+        for sb in row_eagp:
+            if _add(int(sb), sym_offs):
+                done = True
+                break
+
+        # Pass 0b: Early-layer sharpest specificity seeds (before EAGP engages)
+        if not done and not has_eagp and shared_seeds_np is not None and shared_early_seeds > 0:
+            added_sh = 0
+            for sb in shared_seeds_np[bi]:
+                sbi = int(sb)
+                if 0 <= sbi < vlim and sbi not in seen:
+                    added_sh += 1
+                    if _add(sbi, fwd_offs):
+                        done = True
+                        break
+                    if added_sh >= shared_early_seeds:
+                        break
+
+        # Pass 1: Per-head specificity-ordered multi-query top-K (MP + UB)
+        for r_k in range(tok_k):
+            if done or len(chosen) >= k_mq:
+                break
+            for t_rank in range(qs):
+                if done or len(chosen) >= k_mq:
+                    break
+                for gi in range(g):
+                    qt_m = int(mp_ord_np[row, gi, t_rank])
+                    if _add(int(mp_i_np[row, gi, qt_m, r_k]), fwd_offs if (r_k == 0 and t_rank < 2) else single_off):
+                        done = True
+                        break
+                    if len(chosen) >= k_mq:
+                        break
+                    qt_u = int(ub_ord_np[row, gi, t_rank])
+                    if _add(int(ub_i_np[row, gi, qt_u, r_k]), fwd_offs if (r_k == 0 and t_rank < 1) else single_off):
+                        done = True
+                        break
+                    if len(chosen) >= k_mq:
+                        break
+
+        # Pass 2: Final-token UB (preserves exact softmax denominator across all G heads!)
+        for r_i in range(k_cand):
+            if done or len(chosen) >= k_ub_end:
+                break
+            for gi in range(g):
+                if _add(int(ub_last_np[row, gi, r_i]), single_off):
+                    done = True
+                    break
+                if len(chosen) >= k_ub_end:
+                    break
+
+        # Pass 3: Final-token MP (direct induction target!)
+        for r_i in range(k_cand):
+            if done or len(chosen) >= cnt:
+                break
+            for gi in range(g):
+                if _add(int(mp_last_np[row, gi, r_i]), fwd_offs if (r_i < 2) else single_off):
+                    done = True
+                    break
+
+        chosen.sort()
+        sel_out[row, : len(chosen)] = chosen
+    return sel_out, probe_out
+
+
 @torch.no_grad()
 def select_topk_gqa_dual_channel_cpu(
     ub: torch.Tensor,            # [BH, G, N_blk] fp32
@@ -685,7 +851,11 @@ class BoxIndexStore:
     def _ensure_gpu_cap(self, needed: int) -> None:
         if needed <= self._gpu_cap:
             return
-        new_cap = needed if self._gpu_cap == 0 else max(needed, self._gpu_cap + max(256, self._gpu_cap // 2))
+        new_cap = (
+            needed
+            if self._gpu_cap == 0
+            else max(needed, self._gpu_cap + min(2048, max(64, self._gpu_cap // 4)))
+        )
         new_buf = torch.zeros((self.bh, new_cap, self.spec.total_bytes), device=self.device, dtype=torch.uint8)
         if self._gpu_wire is not None and self.max_blocks > 0:
             m = self.max_blocks
@@ -751,7 +921,7 @@ class BoxIndexStore:
         self.residency = "nvme_stream"
 
     @torch.no_grad()
-    def load_from_nvme_to_gpu(self) -> None:
+    def load_from_nvme_to_gpu(self, slack_blocks: int = 64) -> None:
         """Restore full GPU-resident index from NVMe archive via vectorized extent-level Direct-I/O."""
         assert self.nvme_archive is not None
         max_b = self.max_blocks
@@ -765,8 +935,11 @@ class BoxIndexStore:
             for hi in range(self.num_kv_heads):
                 ranges.append((bi, hi, 0, cnt))
         self.nvme_archive.read_block_ranges_multihead(self.layer_idx, ranges, buf_cpu)
-        self._gpu_wire = torch.from_numpy(buf_cpu).to(self.device, non_blocking=False)
-        self._gpu_cap = max_b
+        cap = max_b + max(0, int(slack_blocks))
+        gpu_buf = torch.empty((self.bh, cap, self.spec.total_bytes), device=self.device, dtype=torch.uint8)
+        gpu_buf[:, :max_b, :].copy_(torch.from_numpy(buf_cpu), non_blocking=False)
+        self._gpu_wire = gpu_buf
+        self._gpu_cap = cap
         self.residency = "gpu"
 
     @torch.no_grad()
@@ -886,6 +1059,326 @@ class BoxIndexStore:
         return sel_out, counts_np, probe_out
 
     @torch.no_grad()
+    def _scan_multiquery_wire_gpu(
+        self,
+        q_sub: torch.Tensor,  # [B, H_kv, G, qs, D]
+        wire: torch.Tensor,   # [BH, cn, wire_bytes] u8
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Scan multi-query `[B, H_kv, G, qs, D]` against `wire` in `G * qt <= 128` tiles so
+        Triton `G_PAD` never exceeds 128 for any GQA ratio `G` or prompt length `qs`."""
+        b, h_kv, g, qs, d = q_sub.shape
+        bh = b * h_kv
+        cn = wire.shape[1]
+        qt_step = max(1, 128 // max(g, 1))
+        if qs <= qt_step:
+            q_bh = q_sub.reshape(bh, g * qs, d)
+            ub, mp = scan_box_wire_gpu(q_bh, wire, self.spec)
+            return ub.view(bh, g, qs, cn), mp.view(bh, g, qs, cn)
+
+        ub_out = torch.empty((bh, g, qs, cn), device=q_sub.device, dtype=torch.float32)
+        mp_out = torch.empty((bh, g, qs, cn), device=q_sub.device, dtype=torch.float32)
+        for t0 in range(0, qs, qt_step):
+            t1 = min(t0 + qt_step, qs)
+            tn = t1 - t0
+            q_tile = q_sub[:, :, :, t0:t1, :].contiguous().reshape(bh, g * tn, d)
+            ub_t, mp_t = scan_box_wire_gpu(q_tile, wire, self.spec)
+            ub_out[:, :, t0:t1, :] = ub_t.view(bh, g, tn, cn)
+            mp_out[:, :, t0:t1, :] = mp_t.view(bh, g, tn, cn)
+        return ub_out, mp_out
+
+    @torch.no_grad()
+    def select_topk_multiquery_cpu(
+        self,
+        q_multi: torch.Tensor,  # [B, H_kv, G, Q_len, D] bf16/fp16/fp32
+        k_select: int,
+        sm_scale: float,
+        ub_ratio: float = 0.75,
+        neighbor_expand: bool = True,
+        eagp_seeds: Optional[Sequence[Sequence[int]]] = None,
+        max_query_tokens: int = 32,
+        mq_frac: float = 0.35,
+        ub_frac: float = 0.45,
+        shared_early_seeds: int = 2,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Single-pass multi-query CR-Box scan for follow-up prompts (`Q_len > 1`).
+
+        Combines:
+          1. Optional Exact-Attention-Guided Cross-Layer Propagation (`eagp_seeds`) with
+             symmetric `±2` contiguous block expansion (`[0, +1, -1, +2, -2]`) so multi-block
+             facts split across `B=16` boundaries are retrieved intact across all KV heads.
+          2. Scale-invariant per-token specificity `(top1 - top_kref) / std` across both `MP`
+             and `UB` (immune to query norm & 30-fact boilerplate saturation).
+          3. Final-token Dual-Channel `UB + MP` preserving exact softmax denominator fidelity
+             (and prioritizing `q[-1]` when `k_select <= 8`).
+
+        100% bit-identical across BOTH `"gpu"` and O(1)-RAM `"nvme_stream"` residencies via
+        single-pass Chan parallel variance + running Top-K!
+        """
+        b, h_kv, g, ql, d = q_multi.shape
+        bh = b * h_kv
+        max_b = self.max_blocks
+        if max_b == 0 or k_select <= 0:
+            empty = np.zeros((bh, 0), dtype=np.int32)
+            return empty, np.zeros((bh,), dtype=np.int32), empty
+
+        if ql <= 1:
+            return self.select_topk_cpu(q_multi[:, :, :, -1, :], k_select, sm_scale, ub_ratio=ub_ratio)
+
+        qs = min(ql, max(1, int(max_query_tokens)))
+        q_sub = q_multi[:, :, :, -qs:, :]
+        if q_sub.device != self.device:
+            q_sub = q_sub.to(self.device)
+        if q_sub.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+            q_sub = q_sub.to(torch.bfloat16)
+        q_sub = q_sub.contiguous()
+
+        all_equal = all(c == max_b for c in self.block_counts)
+        valid_counts_bh = [self.block_counts[bi] for bi in range(b) for _ in range(h_kv)]
+        vlim_np = np.asarray(valid_counts_bh, dtype=np.int32)
+        counts_np = np.minimum(vlim_np, k_select).astype(np.int32)
+        k_keep = min(max_b, k_select)
+
+        # Fast exact-dense shortcut: when ALL cold blocks fit in `cold_pool`, skip ranking!
+        if all(c <= k_select for c in self.block_counts):
+            sel_out = np.zeros((bh, k_keep), dtype=np.int32)
+            probe_k = min(8, k_keep)
+            probe_out = np.zeros((bh, probe_k), dtype=np.int32)
+            for row in range(bh):
+                cnt = int(counts_np[row])
+                if cnt > 0:
+                    sel_out[row, :cnt] = np.arange(cnt, dtype=np.int32)
+                    p_n = min(probe_k, cnt)
+                    probe_out[row, :p_n] = np.arange(p_n, dtype=np.int32)
+            return sel_out, counts_np, probe_out
+
+        valid_bh = (
+            None
+            if all_equal
+            else torch.tensor(valid_counts_bh, device=self.device, dtype=torch.int32)
+        )
+        k_ref = min(max_b, 16)
+
+        if self.residency == "gpu":
+            assert self._gpu_wire is not None
+            ub, mp = self._scan_multiquery_wire_gpu(q_sub, self._gpu_wire[:, :max_b, :])
+            if valid_bh is not None:
+                blk_ids = torch.arange(max_b, device=self.device, dtype=torch.int32).view(1, 1, 1, max_b)
+                vm = blk_ids < valid_bh.view(bh, 1, 1, 1)
+                vf = vm.float()
+                cnt_f = valid_bh.clamp(min=1).float().view(bh, 1, 1, 1)
+                mp_mean = (mp * vf).sum(dim=-1, keepdim=True) / cnt_f
+                ub_mean = (ub * vf).sum(dim=-1, keepdim=True) / cnt_f
+                mp_std = (((mp - mp_mean) ** 2) * vf).sum(dim=-1).div(cnt_f.squeeze(-1)).sqrt() + 1e-5
+                ub_std = (((ub - ub_mean) ** 2) * vf).sum(dim=-1).div(cnt_f.squeeze(-1)).sqrt() + 1e-5
+                neg = torch.full_like(ub, -1e30)
+                ub_m = torch.where(vm, ub, neg)
+                mp_m = torch.where(vm, mp, neg)
+            else:
+                mp_std = mp.std(dim=-1, unbiased=False) + 1e-5
+                ub_std = ub.std(dim=-1, unbiased=False) + 1e-5
+                ub_m = ub
+                mp_m = mp
+
+            run_mp_v, run_mp_i = mp_m.topk(k_ref, dim=-1, largest=True, sorted=True)
+            run_ub_v, run_ub_i = ub_m.topk(k_ref, dim=-1, largest=True, sorted=True)
+            run_mp_i = run_mp_i.to(torch.int32)
+            run_ub_i = run_ub_i.to(torch.int32)
+            run_ub_last_i = ub_m[:, :, -1, :].topk(k_keep, dim=-1, largest=True, sorted=True).indices.to(torch.int32)
+            run_mp_last_i = mp_m[:, :, -1, :].topk(k_keep, dim=-1, largest=True, sorted=True).indices.to(torch.int32)
+        else:
+            # Strict O(1)-Host-RAM & O(1)-GPU-VRAM single-pass NVMe streaming scan!
+            assert self.nvme_archive is not None
+            chunk_sz = min(self.stream_chunk_blocks, max_b)
+            stream_pinned, stream_gpu = _StreamScanPool.get(self.device).get_buffers(
+                bh, chunk_sz, self.spec.total_bytes
+            )
+            run_mp_v = torch.full((bh, g, qs, k_ref), -1e30, device=self.device, dtype=torch.float32)
+            run_mp_i = torch.zeros((bh, g, qs, k_ref), device=self.device, dtype=torch.int32)
+            run_ub_v = torch.full((bh, g, qs, k_ref), -1e30, device=self.device, dtype=torch.float32)
+            run_ub_i = torch.zeros((bh, g, qs, k_ref), device=self.device, dtype=torch.int32)
+            run_ub_last_v = torch.full((bh, g, k_keep), -1e30, device=self.device, dtype=torch.float32)
+            run_ub_last_i = torch.zeros((bh, g, k_keep), device=self.device, dtype=torch.int32)
+            run_mp_last_v = torch.full((bh, g, k_keep), -1e30, device=self.device, dtype=torch.float32)
+            run_mp_last_i = torch.zeros((bh, g, k_keep), device=self.device, dtype=torch.int32)
+
+            # Chan's exact parallel variance accumulators [BH, G, qs]
+            n_acc = torch.zeros((bh, 1, 1), device=self.device, dtype=torch.float32)
+            mp_mean_a = torch.zeros((bh, g, qs), device=self.device, dtype=torch.float32)
+            mp_m2_a = torch.zeros((bh, g, qs), device=self.device, dtype=torch.float32)
+            ub_mean_a = torch.zeros((bh, g, qs), device=self.device, dtype=torch.float32)
+            ub_m2_a = torch.zeros((bh, g, qs), device=self.device, dtype=torch.float32)
+
+            is_cuda = self.device.type == "cuda"
+            dma_done: list[Optional[torch.cuda.Event]] = [None, None]
+            buf_idx = 0
+            for c0 in range(0, max_b, chunk_sz):
+                c1 = min(c0 + chunk_sz, max_b)
+                cn = c1 - c0
+                ev = dma_done[buf_idx]
+                if ev is not None:
+                    ev.synchronize()
+
+                ranges = []
+                for bi in range(b):
+                    cnt = self.block_counts[bi]
+                    lo = min(c0, cnt)
+                    hi = min(c1, cnt)
+                    for hi_idx in range(h_kv):
+                        ranges.append((bi, hi_idx, lo, hi))
+                pin_slot = stream_pinned[buf_idx, :, :cn, :]
+                self.nvme_archive.read_block_ranges_multihead(self.layer_idx, ranges, pin_slot.numpy())
+                stream_gpu[:, :cn, :].copy_(pin_slot, non_blocking=is_cuda)
+                if is_cuda:
+                    ev_new = torch.cuda.Event()
+                    ev_new.record()
+                    dma_done[buf_idx] = ev_new
+                buf_idx ^= 1
+
+                ub_c, mp_c = self._scan_multiquery_wire_gpu(q_sub, stream_gpu[:, :cn, :])
+                if valid_bh is not None:
+                    gids = torch.arange(c0, c1, device=self.device, dtype=torch.int32).view(1, 1, 1, cn)
+                    vm = gids < valid_bh.view(bh, 1, 1, 1)
+                    vf = vm.float()
+                    n_b = vf.sum(dim=-1)  # [BH, 1, 1]
+                    n_b_safe = n_b.clamp(min=1.0)
+                    mp_mean_b = (mp_c * vf).sum(dim=-1) / n_b_safe
+                    ub_mean_b = (ub_c * vf).sum(dim=-1) / n_b_safe
+                    mp_m2_b = (((mp_c - mp_mean_b.unsqueeze(-1)) ** 2) * vf).sum(dim=-1)
+                    ub_m2_b = (((ub_c - ub_mean_b.unsqueeze(-1)) ** 2) * vf).sum(dim=-1)
+                    neg = torch.full_like(ub_c, -1e30)
+                    ub_cm = torch.where(vm, ub_c, neg)
+                    mp_cm = torch.where(vm, mp_c, neg)
+                else:
+                    n_b = torch.full((bh, 1, 1), float(cn), device=self.device, dtype=torch.float32)
+                    mp_mean_b = mp_c.mean(dim=-1)
+                    ub_mean_b = ub_c.mean(dim=-1)
+                    mp_m2_b = ((mp_c - mp_mean_b.unsqueeze(-1)) ** 2).sum(dim=-1)
+                    ub_m2_b = ((ub_c - ub_mean_b.unsqueeze(-1)) ** 2).sum(dim=-1)
+                    ub_cm = ub_c
+                    mp_cm = mp_c
+
+                # Exact Chan parallel variance merge
+                n_new = n_acc + n_b
+                n_new_safe = n_new.clamp(min=1.0)
+                has_b = n_b > 0
+                d_mp = mp_mean_b - mp_mean_a
+                d_ub = ub_mean_b - ub_mean_a
+                mp_mean_a = torch.where(has_b, mp_mean_a + d_mp * (n_b / n_new_safe), mp_mean_a)
+                ub_mean_a = torch.where(has_b, ub_mean_a + d_ub * (n_b / n_new_safe), ub_mean_a)
+                coef = (n_acc * n_b) / n_new_safe
+                mp_m2_a = torch.where(has_b, mp_m2_a + mp_m2_b + (d_mp * d_mp) * coef, mp_m2_a)
+                ub_m2_a = torch.where(has_b, ub_m2_a + ub_m2_b + (d_ub * d_ub) * coef, ub_m2_a)
+                n_acc = n_new
+
+                # Update running top-k_ref for MP & UB across all qs tokens
+                ck_r = min(cn, k_ref)
+                cm_v, cm_l = mp_cm.topk(ck_r, dim=-1)
+                cm_i = (cm_l + c0).to(torch.int32)
+                cat_mv = torch.cat([run_mp_v, cm_v], dim=-1)
+                cat_mi = torch.cat([run_mp_i, cm_i], dim=-1)
+                run_mp_v, sel_m = cat_mv.topk(k_ref, dim=-1)
+                run_mp_i = cat_mi.gather(-1, sel_m)
+
+                cu_v, cu_l = ub_cm.topk(ck_r, dim=-1)
+                cu_i = (cu_l + c0).to(torch.int32)
+                cat_uv = torch.cat([run_ub_v, cu_v], dim=-1)
+                cat_ui = torch.cat([run_ub_i, cu_i], dim=-1)
+                run_ub_v, sel_u = cat_uv.topk(k_ref, dim=-1)
+                run_ub_i = cat_ui.gather(-1, sel_u)
+
+                # Update running top-k_keep for final prompt token UB & MP
+                ck_l = min(cn, k_keep)
+                ul_v, ul_l = ub_cm[:, :, -1, :].topk(ck_l, dim=-1)
+                ul_i = (ul_l + c0).to(torch.int32)
+                run_ub_last_v, sel_ul = torch.cat([run_ub_last_v, ul_v], dim=-1).topk(k_keep, dim=-1)
+                run_ub_last_i = torch.cat([run_ub_last_i, ul_i], dim=-1).gather(-1, sel_ul)
+
+                ml_v, ml_l = mp_cm[:, :, -1, :].topk(ck_l, dim=-1)
+                ml_i = (ml_l + c0).to(torch.int32)
+                run_mp_last_v, sel_ml = torch.cat([run_mp_last_v, ml_v], dim=-1).topk(k_keep, dim=-1)
+                run_mp_last_i = torch.cat([run_mp_last_i, ml_i], dim=-1).gather(-1, sel_ml)
+
+            for ev in dma_done:
+                if ev is not None:
+                    ev.synchronize()
+
+            mp_std = (mp_m2_a / n_acc.clamp(min=1.0)).clamp(min=0.0).sqrt() + 1e-5
+            ub_std = (ub_m2_a / n_acc.clamp(min=1.0)).clamp(min=0.0).sqrt() + 1e-5
+
+        # Scale-invariant specificity (top1 - top_{k_ref}) / std on both MP & UB
+        # For asymmetric batches where `valid_count < k_ref`, pick the last valid index cleanly
+        if valid_bh is not None:
+            ref_idx = (valid_bh.clamp(min=1, max=k_ref) - 1).long().view(bh, 1, 1, 1).expand(bh, g, qs, 1)
+            mp_ref = run_mp_v.gather(-1, ref_idx).squeeze(-1)
+            ub_ref = run_ub_v.gather(-1, ref_idx).squeeze(-1)
+        else:
+            mp_ref = run_mp_v[..., k_ref - 1]
+            ub_ref = run_ub_v[..., k_ref - 1]
+        mp_spec = (run_mp_v[..., 0] - mp_ref) / mp_std
+        ub_spec = (run_ub_v[..., 0] - ub_ref) / ub_std
+
+        mp_ord_t = mp_spec.argsort(dim=-1, descending=True).to(torch.int32)
+        ub_ord_t = ub_spec.argsort(dim=-1, descending=True).to(torch.int32)
+        tok_k = min(2, k_ref)
+        mp_i_t = run_mp_i[..., :tok_k].contiguous()
+        ub_i_t = run_ub_i[..., :tok_k].contiguous()
+        ub_last_t = run_ub_last_i.contiguous()
+        mp_last_t = run_mp_last_i.contiguous()
+
+        parts_flat = [
+            mp_ord_t.reshape(-1),
+            ub_ord_t.reshape(-1),
+            mp_i_t.reshape(-1),
+            ub_i_t.reshape(-1),
+            ub_last_t.reshape(-1),
+            mp_last_t.reshape(-1),
+        ]
+        k_sh_cand = 0
+        if shared_early_seeds > 0:
+            sp_b = mp_spec.view(b, h_kv * g * qs)
+            b_ti = run_mp_i[..., 0].view(b, h_kv * g * qs)
+            k_sh_cand = min(sp_b.shape[1], shared_early_seeds * 6)
+            ord_b = sp_b.topk(k_sh_cand, dim=-1).indices
+            parts_flat.append(b_ti.gather(1, ord_b).to(torch.int32).reshape(-1))
+
+        # Single packed D2H copy per layer (eliminates 6 redundant WDDM sync roundtrips!)
+        packed_np = torch.cat(parts_flat, dim=0).cpu().numpy()
+        p0 = 0
+        n_ord = bh * g * qs
+        mp_ord_np = packed_np[p0 : p0 + n_ord].reshape(bh, g, qs); p0 += n_ord
+        ub_ord_np = packed_np[p0 : p0 + n_ord].reshape(bh, g, qs); p0 += n_ord
+        n_ti = bh * g * qs * tok_k
+        mp_i_np = packed_np[p0 : p0 + n_ti].reshape(bh, g, qs, tok_k); p0 += n_ti
+        ub_i_np = packed_np[p0 : p0 + n_ti].reshape(bh, g, qs, tok_k); p0 += n_ti
+        n_last = bh * g * k_keep
+        ub_last_np = packed_np[p0 : p0 + n_last].reshape(bh, g, k_keep); p0 += n_last
+        mp_last_np = packed_np[p0 : p0 + n_last].reshape(bh, g, k_keep); p0 += n_last
+        shared_seeds_np: Optional[np.ndarray] = (
+            packed_np[p0 : p0 + b * k_sh_cand].reshape(b, k_sh_cand) if k_sh_cand > 0 else None
+        )
+
+        sel_out, probe_out = _merge_multiquery_spec_cpu(
+            mp_ord_np=mp_ord_np,
+            ub_ord_np=ub_ord_np,
+            mp_i_np=mp_i_np,
+            ub_i_np=ub_i_np,
+            ub_last_np=ub_last_np,
+            mp_last_np=mp_last_np,
+            counts_np=counts_np,
+            valid_limits_np=vlim_np,
+            k_eff=k_keep,
+            h_kv=h_kv,
+            ub_ratio=ub_ratio,
+            neighbor_expand=neighbor_expand,
+            eagp_seeds=eagp_seeds,
+            shared_seeds_np=shared_seeds_np,
+            shared_early_seeds=shared_early_seeds,
+            mq_frac=mq_frac,
+            ub_frac=ub_frac,
+        )
+        return sel_out, counts_np, probe_out
+
+    @torch.no_grad()
     def select_topk(
         self,
         q_g: torch.Tensor,  # [B, H_kv, G, D] bf16/fp16/fp32
@@ -906,12 +1399,14 @@ class BoxIndexStore:
 def preload_box_stores_to_gpu(
     stores: Sequence[BoxIndexStore],
     box_archive: NVMeBlockArchive,
-    wave_layers: int = 4,
+    wave_layers: int = 2,
+    slack_blocks: int = 64,
 ) -> None:
     """Fast multi-layer vectorized GPU preload for `load_session()`.
 
-    Reads `wave_layers` layers concurrently in ONE high-QD extent-level Direct-I/O wave
-    and copies to GPU before freeing the transient host wave buffer (bounded Host RAM!).
+    Reuses a single bounded host staging buffer across waves (keeping cold-load transient
+    Host RSS minimal) and reserves `slack_blocks` GPU headroom so follow-up prompt spills
+    never trigger expensive full-index GPU reallocations!
     """
     active = [st for st in stores if st.max_blocks > 0]
     for st in stores:
@@ -920,23 +1415,36 @@ def preload_box_stores_to_gpu(
     if not active:
         return
 
-    for w0 in range(0, len(active), max(1, wave_layers)):
-        wave = active[w0 : w0 + max(1, wave_layers)]
+    w_step = max(1, int(wave_layers))
+    max_bh = max(st.bh for st in active)
+    max_blk_any = max(st.max_blocks for st in active)
+    max_wire_b = max(st.spec.total_bytes for st in active)
+    wave_bufs = [
+        np.empty((max_bh, max_blk_any, max_wire_b), dtype=np.uint8)
+        for _ in range(min(w_step, len(active)))
+    ]
+
+    for w0 in range(0, len(active), w_step):
+        wave = active[w0 : w0 + w_step]
         reqs = []
-        bufs = []
-        for st in wave:
+        views = []
+        for wi, st in enumerate(wave):
             max_b = st.max_blocks
-            buf_cpu = np.zeros((st.bh, max_b, st.spec.total_bytes), dtype=np.uint8)
-            bufs.append((st, max_b, buf_cpu))
+            buf_view = wave_bufs[wi][: st.bh, :max_b, : st.spec.total_bytes]
+            views.append((st, max_b, buf_view))
             row = 0
             for bi in range(st.batch_size):
                 cnt = st.block_counts[bi]
                 for hi in range(st.num_kv_heads):
-                    reqs.append((st.layer_idx, bi, hi, 0, cnt, buf_cpu[row]))
+                    reqs.append((st.layer_idx, bi, hi, 0, cnt, buf_view[row]))
                     row += 1
         box_archive.read_block_ranges_multilayer(reqs)
-        for st, max_b, buf_cpu in bufs:
-            st._gpu_wire = torch.from_numpy(buf_cpu).to(st.device, non_blocking=False)
-            st._gpu_cap = max_b
+        for st, max_b, buf_view in views:
+            cap = max_b + max(0, int(slack_blocks))
+            gpu_buf = torch.empty((st.bh, cap, st.spec.total_bytes), device=st.device, dtype=torch.uint8)
+            gpu_buf[:, :max_b, :].copy_(torch.from_numpy(buf_view), non_blocking=False)
+            st._gpu_wire = gpu_buf
+            st._gpu_cap = cap
             st.residency = "gpu"
-        del bufs, reqs
+        del views, reqs
+    del wave_bufs

@@ -21,6 +21,7 @@ import shutil
 import tempfile
 import threading
 import time
+import weakref
 from dataclasses import asdict
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
@@ -74,8 +75,10 @@ class GeoKVL4HFCache(Cache):
         self._step_pad_lens: Optional[torch.Tensor] = None
         self._step_valid_lens: Optional[torch.Tensor] = None
         self._step_mask_parsed: bool = False
-        # Track per-layer multi-token follow-up prefill on Tier-2 sessions
+        # Track per-layer multi-token follow-up prefill on Tier-2 sessions & transient EAGP scores
         self._tier2_followup_kv: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+        self._eagp_scores: Optional[torch.Tensor] = None
+        self._eagp_has_signal: bool = False
 
         # Lazily initialized single-FD NVMe archives (ZERO files created in Tier 1!)
         self._temp_dir: Optional[pathlib.Path] = None
@@ -157,6 +160,14 @@ class GeoKVL4HFCache(Cache):
             self._num_kv_heads = num_kv_heads
             self._head_dim = head_dim
             self.device = device
+            cache_ref = weakref.ref(self)
+
+            def _weak_ensure_archives() -> Tuple[NVMeBlockArchive, NVMeBlockArchive]:
+                c_obj = cache_ref()
+                if c_obj is None:
+                    raise RuntimeError("Parent GeoKVL4HFCache was garbage-collected")
+                return c_obj._ensure_archives()
+
             lc = GeoKVL4LayerCache(
                 layer_idx=layer_idx,
                 batch_size=batch_size,
@@ -166,7 +177,7 @@ class GeoKVL4HFCache(Cache):
                 device=device,
                 gblk_archive=self._gblk_archive,
                 box_archive=self._box_archive,
-                archive_factory=self._ensure_archives,
+                archive_factory=_weak_ensure_archives,
             )
             self.layer_caches[layer_idx] = lc
         return lc
@@ -282,17 +293,15 @@ class GeoKVL4HFCache(Cache):
                 self._tier2_followup_kv.pop(layer_idx, None)
                 return lc._v1.dequantize_all_bf16()
             # Chunk crosses Tier-1 -> Tier-2 boundary: promote ONLY pre-existing tokens now,
-            # and defer the new chunk to causal step-by-step Tier-2 attention (ZERO double-append!).
+            # and defer the new chunk to Tier-2 multi-query follow-up attention (ZERO double-append!).
             lc.promote_to_tier2()
             self._maybe_auto_demote_index_residency()
             self._tier2_followup_kv[layer_idx] = (key_states, value_states)
-            lc.mark_new_turn()
             return key_states, value_states
 
         # Already Tier 2 + multi-token follow-up prompt (e.g., question after cold resume!):
         # Defer append until AFTER attention computes against pre-existing Tier-2 state + new chunk!
         self._tier2_followup_kv[layer_idx] = (key_states, value_states)
-        lc.mark_new_turn()
         return key_states, value_states
 
     def mark_new_turn(self) -> None:
@@ -722,6 +731,22 @@ class GeoKVL4HFCache(Cache):
         if self._closed:
             return
         self._closed = True
+        for lc in self.layer_caches.values():
+            lc._fast_plan = None
+            lc._r_bf16_cache = None
+            lc._shifts2 = None
+            lc._shifts4 = None
+            lc._shifts8 = None
+            lc._archive_factory = None
+            lc._gblk_archive = None
+            lc._box_archive = None
+            if lc.box_store is not None:
+                lc.box_store._gpu_wire = None
+                lc.box_store.nvme_archive = None
+        self.layer_caches.clear()
+        self._tier2_followup_kv.clear()
+        self._eagp_scores = None
+        self._eagp_has_signal = False
         if self._gblk_archive is not None:
             self._gblk_archive.close()
             self._gblk_archive = None
@@ -788,39 +813,124 @@ def geokv_l4_attention_forward(
             followup = cache._tier2_followup_kv.pop(layer_idx, None)
             if followup is not None and lc.tier == 2:
                 k_new, v_new = followup
+                b = int(query.shape[0])
                 step_pad = cache._step_pad_lens if cache._step_mask_parsed else None
                 step_val_full = cache._step_valid_lens if cache._step_mask_parsed else None
-                out_steps = []
                 prev_spilled = lc.telemetry.spilled_blocks
-                for qi in range(q_len):
-                    lc.append(k_new[:, :, qi : qi + 1, :], v_new[:, :, qi : qi + 1, :])
-                    # Always refresh on turn start (qi == 0) AND on final prediction token
-                    # (qi == q_len - 1) whose logits directly predict the first answer token!
-                    # In GPU mode, enable lightweight 0.04ms adaptive probing across the final
-                    # question/entity tokens; in nvme_stream, also refresh near the entity span.
-                    if qi == 0 or qi == q_len - 1:
-                        lc.mark_new_turn()
-                    elif lc.box_store is not None and lc.box_store.residency == "gpu" and qi >= q_len - 16:
-                        lc._post_turn_probes = max(lc._post_turn_probes, 1)
-                    elif q_len > 12 and qi == q_len - 8:
-                        lc.mark_new_turn()
-                    cur_len = lc.get_seq_length()
-                    if step_val_full is not None:
-                        val_i = torch.clamp(step_val_full, max=cur_len)
-                    else:
-                        val_i = None
-                    out_i = lc.decode_attention(
-                        query[:, :, qi : qi + 1, :],
-                        sm_scale=scale,
-                        pad_lens=step_pad,
-                        valid_lens=val_i,
+
+                n_layers = int(cache.num_layers or len(cache.layer_caches) or 1)
+                use_eagp = n_layers >= 4 and lc.box_store is not None and lc.box_store.max_blocks > 0
+                eagp_start = max(1, n_layers // 7)
+                eagp_seeds: Optional[List[List[int]]] = None
+                if (
+                    use_eagp
+                    and cache._eagp_has_signal
+                    and layer_idx > eagp_start
+                    and cache._eagp_scores is not None
+                    and cache._eagp_scores.shape[0] == b
+                ):
+                    n_blk_e = int(cache._eagp_scores.shape[1])
+                    ev_t, ei_t = cache._eagp_scores.topk(min(n_blk_e, 16), dim=-1)
+                    # Single combined D2H transfer (eliminates extra .max().item() sync!)
+                    ev_np = ev_t.cpu().numpy()
+                    ec_np = ei_t.to(torch.int32).cpu().numpy()
+                    eagp_seeds = []
+                    any_pos = False
+                    for bi in range(b):
+                        pks: List[int] = []
+                        if ev_np.shape[1] > 0 and float(ev_np[bi, 0]) > 0.0:
+                            any_pos = True
+                            for ci_j, cand in enumerate(ec_np[bi]):
+                                if float(ev_np[bi, ci_j]) <= 0.0:
+                                    break
+                                ci = int(cand)
+                                if all(abs(ci - p) > 2 for p in pks):
+                                    pks.append(ci)
+                                    break
+                        eagp_seeds.append(pks)
+                    if not any_pos:
+                        eagp_seeds = None
+
+                # ONE single multi-query CR-Box scan + ONE coalesced NVMe fetch per layer!
+                lc.refresh_cold_pool_multiquery(query, scale, eagp_seeds=eagp_seeds)
+
+                active_blk_counts = [
+                    lc.ring_count[row // lc.num_kv_heads] + lc._cold_active_counts[row]
+                    for row in range(lc.bh)
+                ]
+                unmasked_uniform = (
+                    step_pad is None
+                    and step_val_full is None
+                    and len(set(active_blk_counts)) == 1
+                )
+
+                if unmasked_uniform:
+                    # Fast batched active-pool BF16 SDPA (10x faster TTFT, zero refresh storm!)
+                    k_act, v_act, _ = lc.dequantize_active_pool_bf16()
+                    parts_k: List[torch.Tensor] = []
+                    parts_v: List[torch.Tensor] = []
+                    if lc.sink_len > 0 and lc.unquant_k is not None and lc.unquant_v is not None:
+                        parts_k.append(lc.unquant_k[:, :, : lc.sink_len, :])
+                        parts_v.append(lc.unquant_v[:, :, : lc.sink_len, :])
+                    if k_act.shape[2] > 0:
+                        parts_k.append(k_act)
+                        parts_v.append(v_act)
+                    if lc.local_len > 0 and lc.unquant_k is not None and lc.unquant_v is not None:
+                        parts_k.append(lc.unquant_k[:, :, lc.sink_cap : lc.sink_cap + lc.local_len, :])
+                        parts_v.append(lc.unquant_v[:, :, lc.sink_cap : lc.sink_cap + lc.local_len, :])
+                    parts_k.append(k_new)
+                    parts_v.append(v_new)
+                    k_cat = torch.cat(parts_k, dim=2)
+                    v_cat = torch.cat(parts_v, dim=2)
+                    out_cat = _prefill_sdpa_memory_safe(
+                        query, k_cat, v_cat, attention_mask=None, scaling=scale, is_causal=True
                     )
-                    out_steps.append(out_i)
+                    if use_eagp and eagp_start <= layer_idx < (n_layers - 1) and lc.box_store is not None:
+                        max_b_e = lc.box_store.max_blocks
+                        if (
+                            cache._eagp_scores is None
+                            or cache._eagp_scores.shape != (b, max_b_e)
+                            or cache._eagp_scores.device != query.device
+                        ):
+                            cache._eagp_scores = torch.zeros((b, max_b_e), device=query.device, dtype=torch.float32)
+                        lc.update_eagp_scores(
+                            query,
+                            k_cat[:, :, :-q_len, :],
+                            scale,
+                            cache._eagp_scores,
+                            last_q_tokens=16,
+                            prob_threshold=0.20,
+                            decay=0.85,
+                        )
+                        cache._eagp_has_signal = True
+                    lc.append(k_new, v_new)
+                    lc._needs_refresh = False
+                    lc._steps_since_refresh = 1
+                    lc._post_turn_probes = 0
+                else:
+                    # Masked / left-padded asymmetric B > 1 fallback: Paged Stage-1 HAS_MASK=True
+                    # with ZERO redundant mid-prompt NVMe refreshes!
+                    out_steps = []
+                    for qi in range(q_len):
+                        lc.append(k_new[:, :, qi : qi + 1, :], v_new[:, :, qi : qi + 1, :])
+                        lc._needs_refresh = False
+                        lc._steps_since_refresh = 1
+                        lc._post_turn_probes = 0
+                        cur_len = lc.get_seq_length()
+                        val_i = torch.clamp(step_val_full, max=cur_len) if step_val_full is not None else None
+                        out_i = lc.decode_attention(
+                            query[:, :, qi : qi + 1, :],
+                            sm_scale=scale,
+                            pad_lens=step_pad,
+                            valid_lens=val_i,
+                        )
+                        out_steps.append(out_i)
+                    out_cat = torch.cat(out_steps, dim=2)  # [B, H_q, q_len, D]
+
                 if lc.telemetry.spilled_blocks != prev_spilled:
                     cache._maybe_auto_demote_index_residency()
                 if layer_idx == 0:
                     cache._seen_tokens = lc.get_seq_length()
-                out_cat = torch.cat(out_steps, dim=2)  # [B, H_q, q_len, D]
                 cache.prefill_calls += 1
                 return out_cat.transpose(1, 2).contiguous(), None
 
@@ -890,6 +1000,8 @@ def patch_model_with_geokv_l4(model: torch.nn.Module) -> Any:
             c._step_pad_lens = None
             c._step_valid_lens = None
             c._step_mask_parsed = False
+            c._eagp_scores = None
+            c._eagp_has_signal = False
         _set_active_l4_cache(None)
 
     h_pre = base.register_forward_pre_hook(_pre_hook, with_kwargs=True)

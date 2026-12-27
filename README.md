@@ -255,24 +255,41 @@ Evaluated across **`20,367,360` real `(query, block)` pairs** extracted from `Qw
 ### 2. Verified `GeoKV-L4` Kernel, Direct-I/O & Real-LLM E2E Receipts (RTX 3060 12 GB + Samsung 970 EVO Plus NVMe)
 
 - **Fused Triton `CR-Box` Scan, Paged Stage-1 & Direct-I/O ([benchmarks/results/l4_kernel_bench_rtx3060.json](benchmarks/results/l4_kernel_bench_rtx3060.json)):**
-  - TensorCore Triton `crbox_i8_u4` GPU scan (`0` UB violations, starvation-free Per-Head Rank-Interleaved Round-Robin GQA merge): **`39.1 us/layer`** (`1.10 ms` / 28L) at `64K`, **`134.5 us/layer`** (`3.77 ms` / 28L) at `128K`, **`146.7 us/layer`** (`4.11 ms` / 28L) at `256K`.
+  - TensorCore Triton `crbox_i8_u4` GPU scan (`0` UB violations, starvation-free Per-Head Rank-Interleaved Round-Robin GQA merge + multi-query specificity + Exact Attention-Guided Cross-Layer Block Propagation `EAGP` + symmetric `±2` boundary expansion): **`39.1 us/layer`** (`1.10 ms` / 28L) at `64K`, **`134.5 us/layer`** (`3.77 ms` / 28L) at `128K`, **`146.7 us/layer`** (`4.11 ms` / 28L) at `256K`.
   - Paged GeoKV Stage-1 (`geokv/l4/paged_stage1.py`, all 5 codecs, `D=64..256`, `HAS_MASK` disjointness): **`4.82×–7.27×`** faster than BF16 SDPA at `4K` active tokens (`bm` `5.30×`, `bp` `5.53×`, `vq` `5.08×`, `vq8` `7.27×`, `vq_2b` `4.82×`).
-  - Single-FD Cross-Platform Direct-I/O (`geokv/l4/nvme_io.py`): Win32 `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` QD=48 verified active (`1.000×` streaming spill disk ratio; Linux `O_DIRECT`/`posix_fadvise`, macOS `F_NOCACHE`, Copy-on-Write cold sessions).
-- **Real-LLM E2E Verification ([benchmarks/results/geokv_l4_llama32_3b_rtx3060.json](benchmarks/results/geokv_l4_llama32_3b_rtx3060.json), [benchmarks/results/geokv_l4_qwen25_15b_rtx3060.json](benchmarks/results/geokv_l4_qwen25_15b_rtx3060.json)):**
-  - **Tier-1 Zero Regression (4K WikiText-2):** `max_logit_diff = 0.0`, identical PPL (`21.97318` on `Llama-3.2-3B`, `17.37261` on `Qwen2.5-1.5B`), and `0 B` NVMe I/O.
-  - **Tier-2 16K WikiText-2 PPL (`Llama-3.2-3B`, `18.75%` active tokens):** BF16 `8.253`, GeoKV v1 Dense `9.092` (`+10.17%`), **`GeoKV-L4` `8.477` (`+2.71%`, `KL=0.0335`, `16.8×` GPU compression)**.
-  - **Batched `B=2` Mixed-Tier Left-Padded `model.generate()`:** Request 0 stays 100% GPU Tier-1 (`0` cold blocks, 100% token-for-token match with BF16) while Request 1 retrieves its cold NVMe needle (`849201`).
-  - **65,536-Token Cold Session on a 12 GB RTX 3060 (`Llama-3.2-3B`, where BF16 KV = `7.00 GiB` + `5.98 GiB` weights = `12.98 GiB` -> BF16 OOMs):**
-    - Layerwise Flash Prefill (`geokv/l4/layerwise_prefill.py`): `134.2s` at `7.02 GiB` peak VRAM (`488.4 tok/s`).
-    - `save_session()`: `222.8 ms`, `1.38 GiB` total on disk (`5.39×` vs BF16).
-    - Cold-resumed HuggingFace `model.generate()` retrieves `ALPHA-10 = 944797` at 5% depth in both `gpu` index residency (`316.3 MiB` GPU KV = **`22.7×`**, `1.11 MiB` pinned host) and strict `O(1)` `nvme_stream` residency (**`73.2 MiB` GPU KV = `98.0×`**, **`183.3 ms`** median cold open, `6.13 tok/s`).
+  - Single-FD Cross-Platform Direct-I/O (`geokv/l4/nvme_io.py`): Win32 `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` with IOCP (`GetQueuedCompletionStatusEx`, QD=64) and contiguous per-head extent writes verified active (`1.000×` streaming spill disk ratio; Linux `O_DIRECT`/`posix_fadvise`, macOS `F_NOCACHE`, Copy-on-Write immutable cold sessions).
+
+- **Real-LLM E2E Verification (`2048` hot + `1536` cold pool, [geokv_l4_llama32_3b_rtx3060.json](benchmarks/results/geokv_l4_llama32_3b_rtx3060.json), [geokv_l4_qwen25_3b_rtx3060.json](benchmarks/results/geokv_l4_qwen25_3b_rtx3060.json), [geokv_l4_qwen25_15b_rtx3060.json](benchmarks/results/geokv_l4_qwen25_15b_rtx3060.json)):**
+  - **Tier-1 Zero Regression (4K WikiText-2):** `max_logit_diff = 0.0`, identical PPL (`21.97318` on `Llama-3.2-3B`, `15.05965` on `Qwen2.5-3B`, `17.37261` on `Qwen2.5-1.5B`), and `0 B` NVMe I/O across all three models.
+  - **Tier-2 16K WikiText-2 PPL (`21.88%` active tokens, apples-to-apples layerwise prefill):**
+
+| Model (`16K` WikiText-2) | `BF16-Exact` PPL | `GeoKV v1 Dense` PPL ($\Delta$% / tok/s) | **`GeoKV-L4` Tier-2 PPL ($\Delta$% / KL / top-1)** | `GeoKV-L4` Decode | GPU Compression |
+|---|---:|---:|---:|---:|---:|
+| `Llama-3.2-3B-Instruct` | `8.2531` | `8.3054` (`+0.63%` / `11.26`) | **`8.3416` (`+1.07%` / `0.0308` / `90.6%`)** | **`9.08 tok/s`** | **`14.6×`** |
+| `Qwen2.5-3B-Instruct` | `2.7483` | `2.7389` (`-0.34%` / `8.03`) | `3.0025` (`+9.25%` / `0.0776` / `85.2%`) | `7.61 tok/s` | `14.6×` |
+| `Qwen2.5-1.5B-Instruct` | `2.8196` | `2.9123` (`+3.29%` / `10.98`) | `3.0596` (`+8.51%` / `0.0830` / `89.1%`) | `9.27 tok/s` | `14.5×` |
+
+  - **Batched `B=2` Mixed-Tier Left-Padded `model.generate()`:** On all three models, short Request 0 stays 100% GPU Tier-1 (`0` cold blocks spilled; 100% token-for-token match with BF16 on `Llama-3.2-3B` and `Qwen2.5-1.5B`, `"Paris"` on all 3) while long Request 1 retrieves its cold NVMe needle (`849201`).
+  - **65,536-Token 30-Fact Cold Resume (`5%–90%` depths, zero re-prefill, `read_only=True` CoW) on RTX 3060 12 GB:**
+    On `Llama-3.2-3B`, BF16 KV alone is `7.00 GiB` + `5.98 GiB` weights = `12.98 GiB` (**OOMs 12 GB**); `GeoKV-L4` prefills 64K in `123.6s` (`530.4 tok/s`, `7.16 GiB` peak VRAM), saves in `198.7 ms` (`1.38 GiB` on disk, `5.39×` vs BF16), and retrieves **`9/10` (`90.0%`)** in `gpu` mode and **`5/6` (`83.3%`)** in `nvme_stream` mode at `1.22–1.32s` TTFT, `8.8–9.9 tok/s`, and `0.0–6.2 MiB` cold-load Host RSS delta:
+
+| Model (`64K`, 30 Facts) | Index Residency | Multi-Depth Recall | `HF generate()` (`ALPHA-10`) | Cold Open (`load`) | Median TTFT | Decode (`tok/s`) | Refreshes / Phys NVMe Read | GPU KV (`×` BF16) | Host Pinned / Cold-Load RSS $\Delta$ |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`Llama-3.2-3B`** *(BF16 OOMs)* | `gpu` | **`9/10` (`90.0%`)** | **`True`** (`1,485 ms`) | `220.5 ms` | **`1,316.6 ms`** | **`8.80`** | `38` (`1.36`/L) / `67.3 MiB` | `246.5 MiB` (**`29.1×`**) | `1.44 MiB` / **`+6.23 MiB`** (`-13.7` post-Q) |
+| **`Llama-3.2-3B`** *(BF16 OOMs)* | `nvme_stream` | **`5/6` (`83.3%`)** | **`True`** (`1,529 ms`) | **`106.8 ms`** | **`1,218.3 ms`** | **`9.86`** | **`28` (`1.00`/L)** / `64.0 MiB` | **`83.7 MiB` (`85.7×`)** | `13.31 MiB` / **`+0.00 MiB`** (`+32.2` post-Q) |
+| `Qwen2.5-3B` *(YaRN 2.0)*\* | `gpu` | `3/10` (`30.0%`) | `True` (`2,693 ms`) | `141.7 ms` | **`914.6 ms`** | `8.06` | `43` (`1.19`/L) / `20.7 MiB` | `80.2 MiB` (`28.7×`) | `0.39 MiB` / `+6.23 MiB` (`-16.3` post-Q) |
+| `Qwen2.5-3B` *(YaRN 2.0)*\* | `nvme_stream` | `2/6` (`33.3%`) | `True` (`3,712 ms`) | `98.7 ms` | `1,025.0 ms` | `8.81` | `36` (`1.00`/L) / `19.3 MiB` | `27.5 MiB` (`83.9×`) | `3.36 MiB` / `+0.00 MiB` (`+8.2` post-Q) |
+| `Qwen2.5-1.5B` *(YaRN 2.0)*\* | `gpu` | `0/10` (`0.0%`) | `False` (`2,978 ms`) | `117.7 ms` | **`772.5 ms`** | `10.57` | `36` (`1.29`/L) / `16.6 MiB` | `62.5 MiB` (`28.7×`) | `0.36 MiB` / `+6.23 MiB` (`-11.1` post-Q) |
+| `Qwen2.5-1.5B` *(YaRN 2.0)*\* | `nvme_stream` | `0/6` (`0.0%`) | `False` (`3,014 ms`) | `70.3 ms` | **`815.3 ms`** | `10.52` | `28` (`1.00`/L) / `14.9 MiB` | `21.8 MiB` (`82.4×`) | `3.33 MiB` / `+0.00 MiB` (`+7.8` post-Q) |
+
+*\*Honest limitation note on `Qwen2.5-1.5B / 3B` at 64K (`YaRN 2.0`): Unlike native-128K `Llama-3.2-3B` (`H_kv=8, G=3`), `Qwen2.5-1.5B` already degrades to `6/10 (60.0%)` in lossless `BF16-Exact` with YaRN 2.0 (matched `6/10` by dense `GeoKV-BM`, while `Qwen2.5-3B` dense `GeoKV-BM` hits `8/10`). Under `2.3%` sparse Tier-2 retrieval, Qwen2.5 combines high GQA sharing (`H_kv=2, G=6..8` sharing one cold pool), single-digit 6-token numeric codes, and post-RoPE rotation of its giant QKV bias (`||b_K|| ≈ 878`, causing `7.1×` Layer-0 `s_c` drift from `0K` to `62K` under prefix-frozen `mu_K`). Isolated fresh-process `load_session()` RSS includes `~146 MiB` one-time CUDA context/DLL initialization that stays constant across `close()` (`153.5 -> 147.3 MiB` in `gpu`, `146.4 -> 146.4 MiB` in `nvme_stream`, i.e., `0–6 MiB` retained cache RAM).*
 
 ---
 
 ## Reproducibility & Benchmark Commands
 
 ```bash
-# 1. Full local CPU + GPU + SOTA baseline + GeoKV-L4 + HuggingFace test suite (1,159 tests)
+# 1. Full local CPU + GPU + SOTA baseline + GeoKV-L4 + HuggingFace test suite (1,167 tests)
 pytest -q
 
 # 2. Standalone fused Triton decode vs fastest PyTorch BF16 SDPA benchmark (all 4 codecs, 21 shapes)
@@ -290,11 +307,11 @@ python benchmarks/eval_real_llm.py --model NousResearch/Meta-Llama-3.1-8B-Instru
 # 4. GeoKV-L4 indexing math proof, kernel/NVMe Direct-I/O bench, and 64K cold-session E2E bench
 python benchmarks/bench_dcbox_real_llm.py --out benchmarks/results/dcbox_real_llm_proof.json
 python benchmarks/bench_l4_kernels.py --out benchmarks/results/l4_kernel_bench_rtx3060.json
-python benchmarks/bench_l4_e2e.py --model unsloth/Llama-3.2-3B-Instruct --ultra-lengths 65536 \
+python benchmarks/bench_l4_e2e.py --model unsloth/Llama-3.2-3B-Instruct --lengths 65536 \
   --out benchmarks/results/geokv_l4_llama32_3b_rtx3060.json
 
 # 5. All-in-one cloud GPU runner (auto-adapts chunk sizes & VRAM guards for A100 40/80GB, L4 24GB, or G4)
 COLAB_MODEL=Qwen/Qwen2.5-7B-Instruct python benchmarks/colab_run_gpu_suite.py
 ```
 
-*Saved receipt inventory (`benchmarks/results/`): Cloud NVIDIA L4 (`kernel_bench_l4.json`, `llm_eval_qwen25_7b_l4.json`, `llm_eval_llama31_8b_l4.json` collected via `colab-mcp`), local RTX 3060 `GeoKV v1` (`kernel_bench_rtx3060.json`, `llm_eval_qwen25_15b_rtx3060.json`, `llm_eval_qwen25_3b_rtx3060.json`), and local RTX 3060 `GeoKV-L4` (`dcbox_real_llm_proof.json`, `l4_kernel_bench_rtx3060.json`, `geokv_l4_llama32_3b_rtx3060.json`, `geokv_l4_qwen25_15b_rtx3060.json`).*
+*Saved receipt inventory (`benchmarks/results/`): Cloud NVIDIA L4 (`kernel_bench_l4.json`, `llm_eval_qwen25_7b_l4.json`, `llm_eval_llama31_8b_l4.json` collected via `colab-mcp`), local RTX 3060 `GeoKV v1` (`kernel_bench_rtx3060.json`, `llm_eval_qwen25_15b_rtx3060.json`, `llm_eval_qwen25_3b_rtx3060.json`), and local RTX 3060 `GeoKV-L4` (`dcbox_real_llm_proof.json`, `l4_kernel_bench_rtx3060.json`, `geokv_l4_llama32_3b_rtx3060.json`, `geokv_l4_qwen25_3b_rtx3060.json`, `geokv_l4_qwen25_15b_rtx3060.json`).*

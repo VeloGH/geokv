@@ -27,14 +27,15 @@ class GeoKVL4Config:
     geokv: GeoKVConfig = field(default_factory=GeoKVConfig)
     block_size: int = 16
     hot_quant_tokens: int = 2048      # GPU Hot GeoKV ring capacity (multiple of block_size)
-    cold_pool_tokens: int = 1024      # GPU retrieved Cold Pool capacity (multiple of block_size)
+    cold_pool_tokens: int = 1536      # GPU retrieved Cold Pool capacity (multiple of block_size)
     index_mode: IndexMode = "crbox_i8_u4"
     index_residency: IndexResidency = "auto"
     max_index_gpu_mb: float = 512.0   # Auto-demote index to nvme_stream beyond this GPU budget
     stream_chunk_blocks: int = 4096   # O(1) streaming chunk size in nvme_stream mode
     ub_ratio: float = 0.75            # Dual-Channel split: 75% UB + 25% Midpoint
-    refresh_interval: int = 16        # Max decode steps between cold-pool scans
-    adaptive_probe_interval: int = 4  # Lightweight GPU scan cadence for topic-shift detection
+    refresh_interval: int = 32        # Max decode steps between cold-pool scans
+    adaptive_probe_interval: int = 16 # Lightweight GPU scan cadence for topic-shift detection
+    neighbor_expand: bool = True      # Expand top retrieved seeds across [0, +1, +2, -1] B=16 boundaries
     direct_io: bool = True            # OS page-cache bypass (Win32 NO_BUFFERING / O_DIRECT / F_NOCACHE)
     io_workers: int = 8               # Concurrent NVMe Direct-I/O worker threads
     min_mu_fit_tokens: int = 512      # Preferred initial prefix length for freezing mu_K/mu_V

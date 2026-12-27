@@ -126,6 +126,27 @@ if os.name == "nt":
             ("hEvent", ctypes.c_void_p),
         ]
 
+    class _OVERLAPPED_ENTRY(ctypes.Structure):
+        _fields_ = [
+            ("lpCompletionKey", ctypes.c_size_t),
+            ("lpOverlapped", ctypes.POINTER(_OVERLAPPED)),
+            ("Internal", ctypes.c_size_t),
+            ("dwNumberOfBytesTransferred", _wt.DWORD),
+        ]
+
+    _STATUS_END_OF_FILE = 0xC0000011
+
+    _k32.CreateIoCompletionPort.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, _wt.DWORD,
+    ]
+    _k32.CreateIoCompletionPort.restype = ctypes.c_void_p
+
+    _k32.GetQueuedCompletionStatusEx.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(_OVERLAPPED_ENTRY), _wt.ULONG,
+        ctypes.POINTER(_wt.ULONG), _wt.DWORD, _wt.BOOL,
+    ]
+    _k32.GetQueuedCompletionStatusEx.restype = _wt.BOOL
+
     _k32.CreateFileW.argtypes = [
         _wt.LPCWSTR, _wt.DWORD, _wt.DWORD, ctypes.c_void_p,
         _wt.DWORD, _wt.DWORD, ctypes.c_void_p,
@@ -246,6 +267,8 @@ class DirectIOFile:
         self.stats = IOStats()
 
         self._win_handle: Optional[int] = None
+        self._win_iocp: Optional[int] = None
+        self._iocp_lock = threading.Lock()
         self._fd: Optional[int] = None
         self._use_fadvise: bool = False
 
@@ -272,6 +295,8 @@ class DirectIOFile:
                 )
                 if h is not None and h != _INVALID_HANDLE_VALUE:
                     self._win_handle = int(h)
+                    iocp = _k32.CreateIoCompletionPort(ctypes.c_void_p(self._win_handle), None, 0, 0)
+                    self._win_iocp = int(iocp) if iocp else None
                     self.stats.direct_io_active = True
                     self.stats.backend = "win32_no_buffering_overlapped"
                     return
@@ -282,6 +307,8 @@ class DirectIOFile:
             if h is None or h == _INVALID_HANDLE_VALUE:
                 raise ctypes.WinError(ctypes.get_last_error())
             self._win_handle = int(h)
+            iocp = _k32.CreateIoCompletionPort(ctypes.c_void_p(self._win_handle), None, 0, 0)
+            self._win_iocp = int(iocp) if iocp else None
             self.stats.direct_io_active = False
             self.stats.backend = "win32_buffered_overlapped"
             return
@@ -381,7 +408,8 @@ class DirectIOFile:
             ov = _OVERLAPPED()
             ov.Offset = offset & 0xFFFFFFFF
             ov.OffsetHigh = (offset >> 32) & 0xFFFFFFFF
-            ov.hEvent = sc.h_event
+            # Low bit set suppresses IOCP posting for single synchronous overlapped ops (MSDN)
+            ov.hEvent = sc.h_event | 1
             written = _wt.DWORD(0)
             ok = _k32.WriteFile(
                 ctypes.c_void_p(self._win_handle),
@@ -433,7 +461,8 @@ class DirectIOFile:
             ov = _OVERLAPPED()
             ov.Offset = offset & 0xFFFFFFFF
             ov.OffsetHigh = (offset >> 32) & 0xFFFFFFFF
-            ov.hEvent = sc.h_event
+            # Low bit set suppresses IOCP posting for single synchronous overlapped ops (MSDN)
+            ov.hEvent = sc.h_event | 1
             nread = _wt.DWORD(0)
             ok = _k32.ReadFile(
                 ctypes.c_void_p(self._win_handle),
@@ -594,110 +623,132 @@ class DirectIOFile:
         tot_log = 0
         tot_phys = 0
 
-        if os.name == "nt" and n_ops > 1:
+        if os.name == "nt" and n_ops > 1 and self._win_iocp is not None:
             assert self._win_handle is not None
             h_file = ctypes.c_void_p(self._win_handle)
+            h_iocp = ctypes.c_void_p(self._win_iocp)
             max_len = max(op[1] for op in ops)
-            # Adaptive QD keeps scratch RAM bounded while maximizing NVMe IOPS / bandwidth!
+            # Adaptive QD keeps scratch RAM bounded while saturating NVMe IOPS / bandwidth!
             if max_len <= 64 * 1024:
-                max_qd = min(48, n_ops)
+                max_qd = min(64, n_ops)
             elif max_len <= 512 * 1024:
                 max_qd = min(16, n_ops)
             else:
                 max_qd = min(8, n_ops)
 
-            slots = self._get_ov_slots(max_qd, min(max_len, 256 * 1024))
-            free_slots: List[int] = list(range(max_qd))
-            # Active inflight list: (slot_idx, ov_struct, aligned_len, cb)
-            inflight: List[Tuple[int, Any, int, Callable[[mmap.mmap, int], int]]] = []
-            next_op = 0
-            nread_tmp = _wt.DWORD(0)
+            with self._iocp_lock:
+                slots = self._get_ov_slots(max_qd, min(max_len, 256 * 1024))
+                ovs = (_OVERLAPPED * max_qd)()
+                ov_addr_to_slot = {ctypes.addressof(ovs[i]): i for i in range(max_qd)}
+                entries = (_OVERLAPPED_ENTRY * max_qd)()
+                slot_meta: List[Optional[Tuple[int, Callable[[mmap.mmap, int], int]]]] = [None] * max_qd
+                free_slots: List[int] = list(range(max_qd))
+                active_slots: set[int] = set()
+                n_removed = _wt.ULONG(0)
+                nread_tmp = _wt.DWORD(0)
+                next_op = 0
 
-            def _submit_next() -> None:
-                nonlocal next_op, tot_log, tot_phys
-                while next_op < n_ops and free_slots:
-                    a_off, a_len, cb = ops[next_op]
-                    next_op += 1
-                    s_idx = free_slots.pop()
-                    sc = slots[s_idx]
-                    sc.ensure(a_len)
-                    assert sc.h_event is not None and sc.mm is not None
-                    _k32.ResetEvent(ctypes.c_void_p(sc.h_event))
-                    ov = _OVERLAPPED()
-                    ov.Offset = a_off & 0xFFFFFFFF
-                    ov.OffsetHigh = (a_off >> 32) & 0xFFFFFFFF
-                    ov.hEvent = sc.h_event
-                    nread_tmp.value = 0
-                    ok = _k32.ReadFile(
-                        h_file, ctypes.c_void_p(sc.ptr), a_len,
-                        ctypes.byref(nread_tmp), ctypes.byref(ov),
-                    )
-                    if ok:
-                        tot_log += cb(sc.mm, int(nread_tmp.value))
-                        tot_phys += a_len
-                        free_slots.append(s_idx)
-                    else:
-                        err = ctypes.get_last_error()
-                        if err == _ERROR_HANDLE_EOF:
-                            tot_log += cb(sc.mm, int(nread_tmp.value))
-                            tot_phys += a_len
-                            free_slots.append(s_idx)
-                        elif err == _ERROR_IO_PENDING:
-                            inflight.append((s_idx, ov, a_len, cb))
-                        else:
-                            free_slots.append(s_idx)
-                            raise ctypes.WinError(err)
-
-            try:
-                _submit_next()
-                while inflight:
-                    k_in = len(inflight)
-                    handles_arr = (ctypes.c_void_p * k_in)(
-                        *(slots[item[0]].h_event for item in inflight)
-                    )
-                    w_res = _k32.WaitForMultipleObjects(k_in, handles_arr, False, _INFINITE)
-                    if w_res == _WAIT_FAILED or w_res >= _WAIT_OBJECT_0 + k_in:
-                        raise ctypes.WinError(ctypes.get_last_error())
-
-                    # Reap the signaled entry plus any other already-completed inflight entries!
-                    first_idx = int(w_res - _WAIT_OBJECT_0)
-                    completed_indices = [first_idx]
-                    for idx_j in range(k_in):
-                        if idx_j == first_idx:
-                            continue
-                        ev_j = slots[inflight[idx_j][0]].h_event
-                        if _k32.WaitForSingleObject(ctypes.c_void_p(ev_j), 0) == _WAIT_OBJECT_0:
-                            completed_indices.append(idx_j)
-
-                    for idx_j in sorted(completed_indices, reverse=True):
-                        s_idx, ov, a_len, cb = inflight.pop(idx_j)
+                def _submit_next() -> None:
+                    nonlocal next_op, tot_log, tot_phys
+                    while next_op < n_ops and free_slots:
+                        a_off, a_len, cb = ops[next_op]
+                        next_op += 1
+                        s_idx = free_slots.pop()
                         sc = slots[s_idx]
+                        sc.ensure(a_len)
                         assert sc.mm is not None
-                        nread_res = _wt.DWORD(0)
-                        ok_r = _k32.GetOverlappedResult(h_file, ctypes.byref(ov), ctypes.byref(nread_res), False)
-                        if not ok_r:
-                            err2 = ctypes.get_last_error()
-                            if err2 != _ERROR_HANDLE_EOF:
+                        ov = ovs[s_idx]
+                        ov.Internal = 0
+                        ov.InternalHigh = 0
+                        ov.Offset = a_off & 0xFFFFFFFF
+                        ov.OffsetHigh = (a_off >> 32) & 0xFFFFFFFF
+                        ov.hEvent = None
+                        nread_tmp.value = 0
+                        ok = _k32.ReadFile(
+                            h_file, ctypes.c_void_p(sc.ptr), a_len,
+                            ctypes.byref(nread_tmp), ctypes.byref(ov),
+                        )
+                        if ok:
+                            # With IOCP (default modes), even synchronous True posts a completion packet!
+                            slot_meta[s_idx] = (a_len, cb)
+                            active_slots.add(s_idx)
+                        else:
+                            err = ctypes.get_last_error()
+                            if err == _ERROR_IO_PENDING:
+                                slot_meta[s_idx] = (a_len, cb)
+                                active_slots.add(s_idx)
+                            elif err == _ERROR_HANDLE_EOF:
+                                tot_log += cb(sc.mm, int(nread_tmp.value))
+                                tot_phys += a_len
                                 free_slots.append(s_idx)
-                                raise ctypes.WinError(err2)
-                        try:
-                            tot_log += cb(sc.mm, int(nread_res.value))
-                            tot_phys += a_len
-                        finally:
-                            free_slots.append(s_idx)
+                            else:
+                                free_slots.append(s_idx)
+                                raise ctypes.WinError(err)
 
+                try:
                     _submit_next()
-            finally:
-                # Kernel memory-safety barrier: cancel and drain every inflight IRP before
-                # Python unwinds stack-owned OVERLAPPED structs & scratch DMA buffers!
-                if inflight:
-                    for _s_idx, ov, _a_len, _cb in inflight:
-                        _k32.CancelIoEx(h_file, ctypes.byref(ov))
-                    drain_nread = _wt.DWORD(0)
-                    for s_idx, ov, _a_len, _cb in inflight:
-                        _k32.GetOverlappedResult(h_file, ctypes.byref(ov), ctypes.byref(drain_nread), True)
-                        free_slots.append(s_idx)
-                    inflight.clear()
+                    while active_slots:
+                        ok_g = _k32.GetQueuedCompletionStatusEx(
+                            h_iocp, entries, max_qd, ctypes.byref(n_removed), _INFINITE, False
+                        )
+                        if not ok_g:
+                            raise ctypes.WinError(ctypes.get_last_error())
+                        nr = int(n_removed.value)
+                        # First mark ALL dequeued entries no-longer-inflight before running any
+                        # callback that might raise, so finally: never waits on already-reaped IRPs!
+                        reaped = []
+                        for ei in range(nr):
+                            ent = entries[ei]
+                            ov_p = ctypes.addressof(ent.lpOverlapped.contents)
+                            s_idx = ov_addr_to_slot[ov_p]
+                            active_slots.discard(s_idx)
+                            meta = slot_meta[s_idx]
+                            slot_meta[s_idx] = None
+                            reaped.append(
+                                (
+                                    s_idx,
+                                    meta,
+                                    int(ent.Internal) & 0xFFFFFFFF,
+                                    int(ent.dwNumberOfBytesTransferred),
+                                )
+                            )
+                        for r_i, (s_idx, meta, nt_status, n_xfer) in enumerate(reaped):
+                            assert meta is not None
+                            a_len, cb = meta
+                            sc = slots[s_idx]
+                            assert sc.mm is not None
+                            if nt_status != 0 and nt_status != _STATUS_END_OF_FILE:
+                                for rem_s, _, _, _ in reaped[r_i:]:
+                                    free_slots.append(rem_s)
+                                raise OSError(f"Win32 IOCP read failed with NTSTATUS=0x{nt_status:08X}")
+                            try:
+                                tot_log += cb(sc.mm, n_xfer)
+                                tot_phys += a_len
+                                free_slots.append(s_idx)
+                            except BaseException:
+                                for rem_s, _, _, _ in reaped[r_i:]:
+                                    free_slots.append(rem_s)
+                                raise
+                        _submit_next()
+                finally:
+                    # Kernel memory-safety barrier: cancel and drain every inflight IRP before
+                    # Python unwinds stack-owned OVERLAPPED structs & scratch DMA buffers!
+                    if active_slots:
+                        for s_idx in list(active_slots):
+                            _k32.CancelIoEx(h_file, ctypes.byref(ovs[s_idx]))
+                        while active_slots:
+                            n_drain = _wt.ULONG(0)
+                            if not _k32.GetQueuedCompletionStatusEx(
+                                h_iocp, entries, max_qd, ctypes.byref(n_drain), _INFINITE, False
+                            ):
+                                break
+                            for ei in range(int(n_drain.value)):
+                                ov_p = ctypes.addressof(entries[ei].lpOverlapped.contents)
+                                s_idx = ov_addr_to_slot.get(ov_p)
+                                if s_idx is not None:
+                                    active_slots.discard(s_idx)
+                                    slot_meta[s_idx] = None
+                                    free_slots.append(s_idx)
         elif n_ops == 1 or self._max_workers <= 1:
             for a_off, a_len, cb in ops:
                 sc = self._get_scratch(a_len)
@@ -822,6 +873,9 @@ class DirectIOFile:
             for sc in self._scratches:
                 sc.close()
             self._scratches.clear()
+        if os.name == "nt" and self._win_iocp is not None:
+            _k32.CloseHandle(ctypes.c_void_p(self._win_iocp))
+            self._win_iocp = None
         if os.name == "nt" and self._win_handle is not None:
             _k32.CloseHandle(ctypes.c_void_p(self._win_handle))
             self._win_handle = None
@@ -1193,12 +1247,12 @@ class NVMeBlockArchive:
         tot_log = staged_log
         tot_phys = 0
         if base_spans:
-            lb, pb = self._file.read_spans_into_batch(base_spans)
+            lb, pb = self._file.read_spans_into_batch(base_spans, max_merge_gap=4096)
             tot_log += lb
             tot_phys += pb
         if ov_spans:
             assert self._overlay_file is not None
-            lb, pb = self._overlay_file.read_spans_into_batch(ov_spans)
+            lb, pb = self._overlay_file.read_spans_into_batch(ov_spans, max_merge_gap=4096)
             tot_log += lb
             tot_phys += pb
         return tot_log, tot_phys

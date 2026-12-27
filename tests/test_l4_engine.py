@@ -926,3 +926,128 @@ def test_real_llm_layerwise_prefill_with_left_padded_attention_mask(tmp_path: pa
     torch.cuda.empty_cache()
 
 
+@pytest.mark.parametrize("codec", ["bm", "bp", "vq", "vq8", "vq_2b"])
+def test_followup_multitoken_no_refresh_storm_and_all_codecs_batched_parity(
+    tmp_path: pathlib.Path, codec: str
+) -> None:
+    """Regression test (Defect #1):
+      1. A 32-token follow-up prompt on a Tier-2 session MUST execute <= 1 scan & <= 1 NVMe
+         refresh per layer (NO 34x refresh storm!), and spilling hot blocks during append MUST
+         NOT force `_needs_refresh = True`.
+      2. Batched `dequantize_active_pool_bf16()` + SDPA MUST match Paged Stage-1 step-by-step
+         `decode_attention()` (`cos > 0.999`) across ALL 5 codecs (`bm, bp, vq, vq8, vq_2b`)."""
+    from geokv.l4.hf_cache_l4 import _set_active_l4_cache, geokv_l4_attention_forward
+
+    device = torch.device("cuda")
+    torch.manual_seed(1701)
+    b, h_kv, g, d = 1, 2, 4, 128
+    seq_len = 4 + 512 + 256 + 32
+
+    class _DummyAttn(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layer_idx = 0
+
+    mod = _DummyAttn()
+    l4cfg = GeoKVL4Config(
+        geokv=GeoKVConfig(codec=codec),  # type: ignore[arg-type]
+        hot_quant_tokens=256,
+        cold_pool_tokens=128,
+        refresh_interval=32,
+        adaptive_probe_interval=8,
+        storage_dir=str(tmp_path / f"no_storm_{codec}"),
+    )
+    k0 = torch.randn((b, h_kv, seq_len, d), device=device, dtype=torch.bfloat16)
+    v0 = torch.randn((b, h_kv, seq_len, d), device=device, dtype=torch.bfloat16)
+    q_f = torch.randn((b, h_kv * g, 32, d), device=device, dtype=torch.bfloat16)
+    k_f = torch.randn((b, h_kv, 32, d), device=device, dtype=torch.bfloat16)
+    v_f = torch.randn((b, h_kv, 32, d), device=device, dtype=torch.bfloat16)
+
+    with GeoKVL4HFCache(l4cfg, num_layers=1, device=device) as cache:
+        lc = cache.get_or_create_layer(0, b, h_kv, d, device)
+        lc.ingest_full_prefill(k0, v0)
+        cache.reset_decode_telemetry()
+
+        _set_active_l4_cache(cache)
+        try:
+            ko, vo = cache.update(k_f, v_f, layer_idx=0)
+            out_batched, _ = geokv_l4_attention_forward(mod, q_f, ko, vo, attention_mask=None)
+        finally:
+            _set_active_l4_cache(None)
+
+        # Strict anti-storm assertions: 1 scan, 1 NVMe refresh, 0 post-turn probes, _needs_refresh=False!
+        assert lc.telemetry.scan_calls == 1, f"{codec}: expected 1 scan, got {lc.telemetry.scan_calls}"
+        assert lc.telemetry.refresh_io_calls == 1, f"{codec}: expected 1 refresh, got {lc.telemetry.refresh_io_calls}"
+        assert lc._needs_refresh is False, f"{codec}: spill incorrectly re-armed _needs_refresh!"
+        assert lc._post_turn_probes == 0
+        assert lc.get_seq_length() == seq_len + 32
+        lc.assert_disjoint_invariants()
+
+        # Verify parity of dequantize_active_pool_bf16() vs Paged Stage-1 decode on the loaded pool!
+        q_chk = torch.randn((b, h_kv * g, 1, d), device=device, dtype=torch.bfloat16)
+        scale = 1.0 / math.sqrt(d)
+        k_act, v_act, _ = lc.dequantize_active_pool_bf16()
+        k_ref = torch.cat(
+            [lc.unquant_k[:, :, : lc.sink_len, :], k_act, lc.unquant_k[:, :, lc.sink_cap : lc.sink_cap + lc.local_len, :]],
+            dim=2,
+        )
+        v_ref = torch.cat(
+            [lc.unquant_v[:, :, : lc.sink_len, :], v_act, lc.unquant_v[:, :, lc.sink_cap : lc.sink_cap + lc.local_len, :]],
+            dim=2,
+        )
+        out_deq = torch.nn.functional.scaled_dot_product_attention(
+            q_chk, k_ref.repeat_interleave(g, 1), v_ref.repeat_interleave(g, 1), scale=scale
+        )
+        out_paged = lc.decode_attention(q_chk, sm_scale=scale)
+        cos = float(torch.nn.functional.cosine_similarity(out_deq.float().flatten(), out_paged.float().flatten(), dim=0))
+        assert cos > 0.999, f"{codec}: active-pool dequant vs Paged Stage-1 cos={cos:.6f}"
+
+
+def test_cold_session_resume_close_breaks_cycles_and_bounds_host_rss(tmp_path: pathlib.Path) -> None:
+    """Regression test (Defect #3): repeated cold-session `load_session()` -> decode -> `close()`
+    cycles MUST break GC cycles (`layer_caches` cleared) and keep Host RSS strictly bounded."""
+    import gc
+    import psutil
+
+    device = torch.device("cuda")
+    torch.manual_seed(3030)
+    b, h_kv, g, d = 1, 4, 4, 128
+    seq_len = 4 + 1024 + 256 + 32
+    sess_dir = tmp_path / "rss_sess"
+
+    l4cfg = GeoKVL4Config(
+        geokv=GeoKVConfig(codec="bm"),
+        hot_quant_tokens=256,
+        cold_pool_tokens=128,
+        storage_dir=str(sess_dir),
+    )
+    with GeoKVL4HFCache(l4cfg, num_layers=4, device=device) as c:
+        for li in range(4):
+            lc = c.get_or_create_layer(li, b, h_kv, d, device)
+            lc.ingest_full_prefill(
+                torch.randn((b, h_kv, seq_len, d), device=device, dtype=torch.bfloat16),
+                torch.randn((b, h_kv, seq_len, d), device=device, dtype=torch.bfloat16),
+            )
+        c.save_session(sess_dir)
+
+    proc = psutil.Process(os.getpid())
+    q = torch.randn((b, h_kv * g, 1, d), device=device, dtype=torch.bfloat16)
+
+    for res_mode in ("gpu", "nvme_stream"):
+        rss_samples = []
+        for _ in range(3):
+            resumed, _ = GeoKVL4HFCache.load_session(sess_dir, device=device, index_residency=res_mode, read_only=True)
+            for li in range(4):
+                out = resumed.layer_caches[li].decode_attention(q)
+                assert torch.isfinite(out).all()
+            resumed.close(cleanup_temp=False)
+            assert len(resumed.layer_caches) == 0
+            del resumed
+            gc.collect()
+            torch.cuda.empty_cache()
+            rss_samples.append(proc.memory_info().rss / (1024 * 1024))
+        # Steady-state RSS drift between cycle 0 and cycle 2 must stay tiny (< 32 MiB)
+        assert (rss_samples[-1] - rss_samples[0]) < 32.0, f"{res_mode}: RSS leak detected: {rss_samples}"
+
+
+

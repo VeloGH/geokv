@@ -476,11 +476,19 @@ def fit_layer_transform_torch(
 # Fast GPU Bit-Packing & Quantization (Chunked for Zero OOM at 128K!)
 # ---------------------------------------------------------------------------
 
+_PACK_SHIFTS_1B: Dict[str, torch.Tensor] = {}
+_PACK_SHIFTS_2B: Dict[str, torch.Tensor] = {}
+
+
 def _pack_bits_1bit_torch(bits_bool: torch.Tensor) -> torch.Tensor:
     """Pack boolean/binary {0,1} tensor along last dim: (..., D) -> (..., D // 8) uint8."""
     d = bits_bool.shape[-1]
     b = bits_bool.to(torch.uint8).reshape(*bits_bool.shape[:-1], d // 8, 8)
-    shifts = torch.arange(8, device=bits_bool.device, dtype=torch.uint8)
+    key = canonical_device_key(bits_bool.device)
+    shifts = _PACK_SHIFTS_1B.get(key)
+    if shifts is None:
+        shifts = torch.arange(8, device=bits_bool.device, dtype=torch.uint8)
+        _PACK_SHIFTS_1B[key] = shifts
     return (b << shifts).sum(dim=-1, dtype=torch.uint8).contiguous()
 
 
@@ -491,7 +499,11 @@ def _pack_signs_1bit_torch(x: torch.Tensor) -> torch.Tensor:
 def _pack_2bit_torch(idx: torch.Tensor) -> torch.Tensor:
     d = idx.shape[-1]
     grp = idx.to(torch.uint8).reshape(*idx.shape[:-1], d // 4, 4)
-    shifts = torch.tensor([0, 2, 4, 6], device=idx.device, dtype=torch.uint8)
+    key = canonical_device_key(idx.device)
+    shifts = _PACK_SHIFTS_2B.get(key)
+    if shifts is None:
+        shifts = torch.tensor([0, 2, 4, 6], device=idx.device, dtype=torch.uint8)
+        _PACK_SHIFTS_2B[key] = shifts
     return (grp << shifts).sum(dim=-1, dtype=torch.uint8).contiguous()
 
 

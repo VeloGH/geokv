@@ -410,4 +410,76 @@ def test_gqa_rank_interleaved_selection_zero_flat_head_starvation() -> None:
         assert 300 in set(probe[row].tolist())
 
 
+@pytest.mark.parametrize("g", [4, 7])
+def test_box_index_multiquery_gpu_vs_nvme_stream_exact_parity_and_neighbor_expand(
+    tmp_path: pathlib.Path, g: int
+) -> None:
+    """Verify `select_topk_multiquery_cpu` produces 100% bit-identical selection between
+    `gpu` and O(1) `nvme_stream` residencies (via Chan parallel variance + running Top-K),
+    handles `G * qs > 128` tiling cleanly, expands EAGP seeds across symmetric ±2 boundaries,
+    and never leaks out-of-range block IDs on asymmetric `B=3` batches!"""
+    device = torch.device("cuda")
+    torch.manual_seed(4242 + g)
+    b, h_kv, d, bs = 3, 2, 128, 16
+    spec = BoxWireSpec.for_mode("crbox_i8_u4", d, block_size=bs)
+    p = tmp_path / f"mq_parity_g{g}.box"
+
+    with NVMeBlockArchive(p, block_bytes=spec.total_bytes, mode="w+b", direct_io=True, max_workers=4) as arc:
+        store = BoxIndexStore(
+            spec=spec,
+            layer_idx=0,
+            batch_size=b,
+            num_kv_heads=h_kv,
+            device=device,
+            residency="gpu",
+            nvme_archive=arc,
+            stream_chunk_blocks=96,  # force multi-chunk streaming!
+        )
+        # Asymmetric B=3: batch 0 = 0 blks, batch 1 = 120 blks, batch 2 = 320 blks
+        store.append_centered_keys(torch.randn((h_kv, 120 * bs, d), device=device, dtype=torch.bfloat16), batch_idx=1)
+        store.append_centered_keys(torch.randn((h_kv, 320 * bs, d), device=device, dtype=torch.bfloat16), batch_idx=2)
+
+        q_multi = torch.randn((b, h_kv, g, 28, d), device=device, dtype=torch.bfloat16)
+        sm_scale = 1.0 / math.sqrt(d)
+        eagp_seeds = [[], [50], [200]]
+
+        sel_gpu, cnt_gpu, probe_gpu = store.select_topk_multiquery_cpu(
+            q_multi,
+            k_select=48,
+            sm_scale=sm_scale,
+            ub_ratio=0.75,
+            neighbor_expand=True,
+            eagp_seeds=eagp_seeds,
+            max_query_tokens=28,
+        )
+
+        # Switch to strict O(1) nvme_stream mode -> MUST match GPU-resident selection!
+        store.drop_gpu_resident_copy()
+        assert store.allocated_gpu_bytes() == 0
+        sel_nvme, cnt_nvme, probe_nvme = store.select_topk_multiquery_cpu(
+            q_multi,
+            k_select=48,
+            sm_scale=sm_scale,
+            ub_ratio=0.75,
+            neighbor_expand=True,
+            eagp_seeds=eagp_seeds,
+            max_query_tokens=28,
+        )
+
+        np.testing.assert_array_equal(cnt_gpu, cnt_nvme)
+        assert cnt_gpu.tolist() == [0, 0, 48, 48, 48, 48]
+        np.testing.assert_array_equal(sel_gpu, sel_nvme)
+        np.testing.assert_array_equal(probe_gpu, probe_nvme)
+
+        # Verify symmetric ±2 EAGP neighbor expansion is present in ALL KV heads of batches 1 & 2!
+        for hi in range(h_kv):
+            s1 = set(sel_gpu[1 * h_kv + hi, :48].tolist())
+            s2 = set(sel_gpu[2 * h_kv + hi, :48].tolist())
+            assert {48, 49, 50, 51, 52}.issubset(s1), f"Missing ±2 span for seed 50: {s1}"
+            assert {198, 199, 200, 201, 202}.issubset(s2), f"Missing ±2 span for seed 200: {s2}"
+            assert all(0 <= x < 120 for x in s1)
+            assert all(0 <= x < 320 for x in s2)
+
+
+
 

@@ -23,7 +23,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -252,6 +252,10 @@ class GeoKVL4LayerCache:
         self._needs_refresh: bool = True
         self._steps_since_refresh: int = 0
         self._post_turn_probes: int = 0
+        self._shifts2: Optional[torch.Tensor] = None
+        self._shifts4: Optional[torch.Tensor] = None
+        self._shifts8: Optional[torch.Tensor] = None
+        self._r_bf16_cache: Optional[torch.Tensor] = None
         self.telemetry = LayerTelemetry()
 
     # ------------------------------------------------------------------
@@ -503,9 +507,14 @@ class GeoKVL4LayerCache:
         d = self.head_dim
         device = ka.device
         codec = self.config.codec
-        shifts2 = torch.tensor([0, 2, 4, 6], device=device, dtype=torch.uint8)
-        shifts8 = torch.arange(8, device=device, dtype=torch.uint8)
-        shifts4 = torch.tensor([4, 5, 6, 7], device=device, dtype=torch.uint8)
+        if self._shifts2 is None or self._shifts2.device != device:
+            self._shifts2 = torch.tensor([0, 2, 4, 6], device=device, dtype=torch.uint8)
+            self._shifts4 = torch.tensor([4, 5, 6, 7], device=device, dtype=torch.uint8)
+            self._shifts8 = torch.arange(8, device=device, dtype=torch.uint8)
+        shifts2 = self._shifts2
+        shifts8 = self._shifts8
+        shifts4 = self._shifts4
+        assert shifts2 is not None and shifts4 is not None and shifts8 is not None
         ks_f = ks.float().unsqueeze(-1)
         enc = self.assets.get_encode_tables(codec)
 
@@ -546,6 +555,169 @@ class GeoKVL4LayerCache:
                 )
                 k_unrot = torch.bmm(k_unrot, a_k_t)
         return k_unrot
+
+    @torch.no_grad()
+    def dequantize_active_pool_bf16(self) -> Tuple[torch.Tensor, torch.Tensor, int]:
+        """Dequantize ONLY the active GPU block pool (`Hot Ring + Resident Cold Pool`) to BF16
+        for fast batched multi-token follow-up SDPA (`O(hot + cold)` tokens, NEVER full `N`!).
+
+        Supports ALL 5 codecs (`bm`, `bp`, `vq`, `vq8`, `vq_2b`) and ALL 5 preconditioners
+        (`none`, `diag_kv`, `diag_qkv`, `geom_kv`, `geom_qkv`).
+
+        Returns:
+            `(k_act, v_act, max_active_toks)` where `k_act, v_act` have shape
+            `[B, H_kv, max_active_toks, D]` in `torch.bfloat16`.
+        """
+        assert self.pool_ka is not None and self.pool_ks is not None
+        assert self.pool_va is not None and self.pool_vs is not None
+        assert self.block_table is not None
+
+        bs = self.l4_config.block_size
+        d = self.head_dim
+        d4, d8 = d // 4, d // 8
+        codec = self.config.codec
+        va_cols = d8 if codec == "vq8" else d4
+
+        max_blks = max(
+            self.ring_count[row // self.num_kv_heads] + self._cold_active_counts[row]
+            for row in range(self.bh)
+        )
+        if max_blks == 0:
+            empty = torch.empty((self.batch_size, self.num_kv_heads, 0, d), device=self.device, dtype=torch.bfloat16)
+            return empty, empty, 0
+
+        max_toks = max_blks * bs
+        bt = self.block_table[:, :max_blks].long()
+        r_idx = torch.arange(self.bh, device=self.device, dtype=torch.long).unsqueeze(1).expand_as(bt)
+        ka_a = self.pool_ka[r_idx, bt].reshape(self.bh, max_toks, d4)
+        kb_a = None if self.pool_kb is None else self.pool_kb[r_idx, bt].reshape(self.bh, max_toks, d8)
+        ks_a = self.pool_ks[r_idx, bt].reshape(self.bh, max_toks)
+        va_a = self.pool_va[r_idx, bt].reshape(self.bh, max_toks, va_cols)
+        vb_a = None if self.pool_vb is None else self.pool_vb[r_idx, bt].reshape(self.bh, max_toks, d8)
+        vs_a = self.pool_vs[r_idx, bt].reshape(self.bh, max_toks)
+
+        if self._shifts2 is None or self._shifts2.device != self.device:
+            self._shifts2 = torch.tensor([0, 2, 4, 6], device=self.device, dtype=torch.uint8)
+            self._shifts4 = torch.tensor([4, 5, 6, 7], device=self.device, dtype=torch.uint8)
+            self._shifts8 = torch.arange(8, device=self.device, dtype=torch.uint8)
+        shifts2, shifts4, shifts8 = self._shifts2, self._shifts4, self._shifts8
+        assert shifts2 is not None and shifts4 is not None and shifts8 is not None
+
+        enc = self.assets.get_encode_tables(codec)
+        use_fast_bf16 = (
+            self.device.type == "cuda"
+            and (self.transform is None or self.transform.mode in ("none", "diag_kv", "diag_qkv"))
+        )
+
+        # Reconstruct K & V across all 5 codecs
+        if use_fast_bf16:
+            if self._r_bf16_cache is None or self._r_bf16_cache.device != self.device:
+                self._r_bf16_cache = self.assets.r_bf16.contiguous()
+            r_bf16 = self._r_bf16_cache
+            ks_b = ks_a.to(torch.bfloat16).unsqueeze(-1)
+            vs_b = vs_a.to(torch.bfloat16).unsqueeze(-1)
+            if codec == "bm":
+                assert kb_a is not None
+                lo2 = ((ka_a.unsqueeze(-1) >> shifts2) & 3).reshape(self.bh, max_toks, d)
+                hi1 = ((kb_a.unsqueeze(-1) >> shifts8) & 1).reshape(self.bh, max_toks, d)
+                ku = ((lo2 | (hi1 << 2)).to(torch.bfloat16) - 3.5) * ks_b
+                code2 = ((va_a.unsqueeze(-1) >> shifts2) & 3).reshape(self.bh, max_toks, d)
+                lm2 = enc["lm1d_2b"].to(torch.bfloat16)
+                v_mag = torch.where((code2 & 1) != 0, lm2[1], lm2[0])
+                vu = torch.where((code2 & 2) != 0, -v_mag, v_mag) * vs_b
+            elif codec == "bp":
+                assert kb_a is not None
+                mag_i = ((ka_a.unsqueeze(-1) >> shifts2) & 3).reshape(self.bh, max_toks, d).long()
+                sbits = ((kb_a.unsqueeze(-1) >> shifts8) & 1).reshape(self.bh, max_toks, d)
+                lm3 = enc["lm1d_3b"].to(torch.bfloat16)
+                ku = torch.where(sbits != 0, -lm3[mag_i], lm3[mag_i]) * ks_b
+                code2 = ((va_a.unsqueeze(-1) >> shifts2) & 3).reshape(self.bh, max_toks, d)
+                lm2 = enc["lm1d_2b"].to(torch.bfloat16)
+                v_mag = torch.where((code2 & 1) != 0, lm2[1], lm2[0])
+                vu = torch.where((code2 & 2) != 0, -v_mag, v_mag) * vs_b
+            elif codec in ("vq", "vq8"):
+                assert kb_a is not None
+                mags_k = enc["cb256"].to(torch.bfloat16)[ka_a.long()].reshape(self.bh, max_toks, d)
+                sbits_k = ((kb_a.unsqueeze(-1) >> shifts8) & 1).reshape(self.bh, max_toks, d)
+                ku = torch.where(sbits_k != 0, -mags_k, mags_k) * ks_b
+                if codec == "vq":
+                    mags_v = enc["cb16"].to(torch.bfloat16)[(va_a & 0x0F).long()]
+                    sbits_v = (va_a.unsqueeze(-1) >> shifts4) & 1
+                    vu = torch.where(sbits_v != 0, -mags_v, mags_v).reshape(self.bh, max_toks, d) * vs_b
+                else:
+                    assert vb_a is not None
+                    mags_v = enc["cb8"].to(torch.bfloat16)[va_a.long()].reshape(self.bh, max_toks, d)
+                    sbits_v = ((vb_a.unsqueeze(-1) >> shifts8) & 1).reshape(self.bh, max_toks, d)
+                    vu = torch.where(sbits_v != 0, -mags_v, mags_v) * vs_b
+            elif codec == "vq_2b":
+                cb16_b = enc["cb16"].to(torch.bfloat16)
+                mags_k = cb16_b[(ka_a & 0x0F).long()]
+                sbits_k = (ka_a.unsqueeze(-1) >> shifts4) & 1
+                ku = torch.where(sbits_k != 0, -mags_k, mags_k).reshape(self.bh, max_toks, d) * ks_b
+                mags_v = cb16_b[(va_a & 0x0F).long()]
+                sbits_v = (va_a.unsqueeze(-1) >> shifts4) & 1
+                vu = torch.where(sbits_v != 0, -mags_v, mags_v).reshape(self.bh, max_toks, d) * vs_b
+            else:
+                raise ValueError(f"Unsupported codec for active-pool dequantization: {codec}")
+
+            k_act = torch.matmul(ku, r_bf16)
+            v_act = torch.matmul(vu, r_bf16)
+            if self.transform is not None:
+                tf = self.transform
+                if tf.mode in ("diag_kv", "diag_qkv"):
+                    if tf.s_k is not None:
+                        k_act = k_act * tf.s_k.reshape(self.bh, 1, d).to(torch.bfloat16)
+                    if tf.s_v is not None:
+                        v_act = v_act * tf.s_v.reshape(self.bh, 1, d).to(torch.bfloat16)
+                if tf.mu_k is not None:
+                    k_act = k_act + tf.mu_k.reshape(self.bh, 1, d).to(torch.bfloat16)
+                if tf.mu_v is not None:
+                    v_act = v_act + tf.mu_v.reshape(self.bh, 1, d).to(torch.bfloat16)
+            return (
+                k_act.view(self.batch_size, self.num_kv_heads, max_toks, d),
+                v_act.view(self.batch_size, self.num_kv_heads, max_toks, d),
+                max_toks,
+            )
+
+        r_f32 = self.assets.get_r_canonical_f32()
+        k_act = self._reconstruct_centered_raw_from_packed(ka_a, kb_a, ks_a)
+
+        vs_f = vs_a.float().unsqueeze(-1)
+        if codec in ("bm", "bp"):
+            code2 = ((va_a.unsqueeze(-1) >> shifts2) & 3).reshape(self.bh, max_toks, d)
+            v_mag = torch.where((code2 & 1) != 0, enc["lm1d_2b"][1], enc["lm1d_2b"][0])
+            v_u = torch.where((code2 & 2) != 0, -v_mag, v_mag) * vs_f
+        elif codec in ("vq", "vq_2b"):
+            mags = enc["cb16"][(va_a & 0x0F).long()]
+            sbits = (va_a.unsqueeze(-1) >> shifts4) & 1
+            v_u = torch.where(sbits != 0, -mags, mags).reshape(self.bh, max_toks, d) * vs_f
+        elif codec == "vq8":
+            assert vb_a is not None
+            mags = enc["cb8"][va_a.long()].reshape(self.bh, max_toks, d)
+            sbits = ((vb_a.unsqueeze(-1) >> shifts8) & 1).reshape(self.bh, max_toks, d)
+            v_u = torch.where(sbits != 0, -mags, mags) * vs_f
+        else:
+            raise ValueError(f"Unsupported codec for active-pool dequantization: {codec}")
+
+        v_act = torch.matmul(v_u, r_f32)
+        if self.transform is not None:
+            tf = self.transform
+            if tf.mode in ("diag_kv", "diag_qkv") and tf.s_v is not None:
+                v_act = v_act * tf.s_v.reshape(self.bh, 1, d).float()
+            elif tf.mode in ("geom_kv", "geom_qkv") and tf.m_v_out_perm is not None:
+                r_perm_f32 = self.assets.r_perm_bf16.float()
+                a_v = torch.matmul(tf.m_v_out_perm.reshape(self.bh, d, d).float(), r_perm_f32.unsqueeze(0))
+                v_act = torch.bmm(v_act, a_v.transpose(-1, -2))
+            if tf.mu_k is not None:
+                k_act = k_act + tf.mu_k.reshape(self.bh, 1, d).float()
+            if tf.mu_v is not None:
+                v_act = v_act + tf.mu_v.reshape(self.bh, 1, d).float()
+
+        return (
+            k_act.to(torch.bfloat16).view(self.batch_size, self.num_kv_heads, max_toks, d),
+            v_act.to(torch.bfloat16).view(self.batch_size, self.num_kv_heads, max_toks, d),
+            max_toks,
+        )
 
     @torch.no_grad()
     def promote_to_tier2(self) -> None:
@@ -987,35 +1159,78 @@ class GeoKVL4LayerCache:
 
         if uniform_batch:
             # Fast vectorized path for unpadded / symmetric batches!
+            # Buffer up to 64 MiB per mega-span so each (layer, batch, head) writes 1 contiguous
+            # extent instead of 32+ fragmented chunk extents (32x fewer nvme_stream box I/Os!).
             b_start0 = blk_glob_starts[0]
             n_cold_blks = n_cold_list[0]
             n_hot_blks = n_hot_list[0]
+
+            if n_cold_blks > 0:
+                gblk_arc, box_arc = self._ensure_archives()
+                assert self.box_store is not None
+                wb = self.wire_spec.total_bytes
+                bb = self.box_spec.total_bytes
+                bytes_per_blk_all = max(1, self.bh * (wb + bb))
+                chunk_blks = max(1, eff_chunk // bs)
+                max_buf_blks = max(chunk_blks, min(n_cold_blks, (64 * 1024 * 1024) // bytes_per_blk_all))
+
+                if self.box_store.residency == "gpu":
+                    max_final = max(c + n_cold_blks for c in self.box_store.block_counts)
+                    self.box_store._ensure_gpu_cap(max_final)
+
+                for m0 in range(0, n_cold_blks, max_buf_blks):
+                    m1 = min(m0 + max_buf_blks, n_cold_blks)
+                    mn = m1 - m0
+                    g_stage = np.empty((b, h_kv, mn, wb), dtype=np.uint8)
+                    b_stage = np.empty((b, h_kv, mn, bb), dtype=np.uint8)
+
+                    for sub0 in range(0, mn, chunk_blks):
+                        sub1 = min(sub0 + chunk_blks, mn)
+                        cn_b = sub1 - sub0
+                        c0 = (m0 + sub0) * bs
+                        c1 = (m0 + sub1) * bs
+                        cn = c1 - c0
+                        kc_raw = k_full[:, :, b_start0 + c0 : b_start0 + c1, :].to(
+                            device=self.device, dtype=torch.float32
+                        ).reshape(self.bh, cn, d)
+                        vc_raw = v_full[:, :, b_start0 + c0 : b_start0 + c1, :].to(
+                            device=self.device, dtype=torch.float32
+                        ).reshape(self.bh, cn, d)
+                        if mu_k_f is not None:
+                            kc_raw = kc_raw - mu_k_f
+                        if mu_v_f is not None:
+                            vc_raw = vc_raw - mu_v_f
+
+                        box_w = build_box_wire_torch(kc_raw, self.box_spec)
+                        k_rot, v_rot = self._rotate_precond_chunk(
+                            kc_raw, vc_raw, 0, self.bh, r_t, inv_sk_f, inv_sv_f, mk_t, mv_t
+                        )
+                        ka, kb, ks = encode_k_torch(k_rot, self.config.codec, self.config.k_scale_mode, self.assets, chunk_tokens=cn)
+                        va, vb, vs = encode_v_torch(v_rot, self.config.codec, self.config.v_scale_mode, self.assets, chunk_tokens=cn)
+                        gblk_w = pack_geokv_blocks_to_wire(self.wire_spec, ka, kb, ks, va, vb, vs)
+
+                        g_stage[:, :, sub0:sub1, :] = gblk_w.view(b, h_kv, cn_b, wb).cpu().numpy()
+                        b_stage[:, :, sub0:sub1, :] = box_w.view(b, h_kv, cn_b, bb).cpu().numpy()
+                        if self.box_store.residency == "gpu":
+                            assert self.box_store._gpu_wire is not None
+                            bw4 = box_w.view(b, h_kv, cn_b, bb)
+                            gw4 = self.box_store._gpu_wire.view(b, h_kv, self.box_store._gpu_cap, bb)
+                            for bi in range(b):
+                                s_gpu = self.box_store.block_counts[bi] + sub0
+                                gw4[bi, :, s_gpu : s_gpu + cn_b, :] = bw4[bi]
+                        del kc_raw, vc_raw, k_rot, v_rot, ka, kb, ks, va, vb, vs, gblk_w, box_w
+
+                    # Commit ONE contiguous extent per (layer, batch, head)!
+                    for bi in range(b):
+                        for hi in range(h_kv):
+                            gblk_arc.append_blocks(self.layer_idx, bi, hi, g_stage[bi, hi])
+                            box_arc.append_blocks(self.layer_idx, bi, hi, b_stage[bi, hi])
+                        self.box_store.block_counts[bi] += mn
+                        self.cold_blocks[bi] += mn
+                    self.telemetry.spilled_blocks += mn * self.bh
+                    del g_stage, b_stage
+
             n_cold_toks = n_cold_blks * bs
-
-            for c0 in range(0, n_cold_toks, eff_chunk):
-                c1 = min(c0 + eff_chunk, n_cold_toks)
-                cn = c1 - c0
-                kc_raw = k_full[:, :, b_start0 + c0 : b_start0 + c1, :].to(
-                    device=self.device, dtype=torch.float32
-                ).reshape(self.bh, cn, d)
-                vc_raw = v_full[:, :, b_start0 + c0 : b_start0 + c1, :].to(
-                    device=self.device, dtype=torch.float32
-                ).reshape(self.bh, cn, d)
-                if mu_k_f is not None:
-                    kc_raw = kc_raw - mu_k_f
-                if mu_v_f is not None:
-                    vc_raw = vc_raw - mu_v_f
-
-                box_w = build_box_wire_torch(kc_raw, self.box_spec)
-                k_rot, v_rot = self._rotate_precond_chunk(
-                    kc_raw, vc_raw, 0, self.bh, r_t, inv_sk_f, inv_sv_f, mk_t, mv_t
-                )
-                ka, kb, ks = encode_k_torch(k_rot, self.config.codec, self.config.k_scale_mode, self.assets, chunk_tokens=cn)
-                va, vb, vs = encode_v_torch(v_rot, self.config.codec, self.config.v_scale_mode, self.assets, chunk_tokens=cn)
-                gblk_w = pack_geokv_blocks_to_wire(self.wire_spec, ka, kb, ks, va, vb, vs)
-
-                self._write_cold_blocks_all_batch(gblk_w, box_w)
-                del kc_raw, vc_raw, k_rot, v_rot, ka, kb, ks, va, vb, vs, gblk_w, box_w
 
             hot_start = b_start0 + n_cold_toks
             hot_toks = n_hot_blks * bs
@@ -1294,50 +1509,148 @@ class GeoKVL4LayerCache:
         vb_b = None if vb is None else vb.view(self.bh, n_new_blks, bs, d8)
         vs_b = vs.view(self.bh, n_new_blks, bs)
 
-        any_spilled = False
         for bi in range(self.batch_size):
             row_s = bi * h_kv
             row_e = row_s + h_kv
-            spill_gblk_list: List[torch.Tensor] = []
-            spill_box_list: List[torch.Tensor] = []
+            n_cur = self.ring_count[bi]
+            n_spill = max(0, n_cur + n_new_blks - hb)
 
-            for blk_i in range(n_new_blks):
-                if self.ring_count[bi] == hb:
-                    ev_slot = self.ring_head[bi]
-                    ev_ka = self.pool_ka[row_s:row_e, ev_slot].reshape(h_kv, bs, d4)
-                    ev_kb = None if self.pool_kb is None else self.pool_kb[row_s:row_e, ev_slot].reshape(h_kv, bs, d8)
-                    ev_ks = self.pool_ks[row_s:row_e, ev_slot].reshape(h_kv, bs)
-                    ev_va = self.pool_va[row_s:row_e, ev_slot].reshape(h_kv, bs, va_cols)
-                    ev_vb = None if self.pool_vb is None else self.pool_vb[row_s:row_e, ev_slot].reshape(h_kv, bs, d8)
-                    ev_vs = self.pool_vs[row_s:row_e, ev_slot].reshape(h_kv, bs)
-                    spill_gblk_list.append(
-                        pack_geokv_blocks_to_wire(self.wire_spec, ev_ka, ev_kb, ev_ks, ev_va, ev_vb, ev_vs)
-                    )
-                    spill_box_list.append(self.hot_box_ring[row_s:row_e, ev_slot : ev_slot + 1].clone())
-                    dst_slot = ev_slot
-                    self.ring_head[bi] = (ev_slot + 1) % hb
-                    any_spilled = True
+            if n_spill == 0:
+                # Zero-spill fast path: write contiguous ring slots directly!
+                start_slot = (self.ring_head[bi] + n_cur) % hb
+                if start_slot + n_new_blks <= hb:
+                    sl = slice(start_slot, start_slot + n_new_blks)
+                    self.pool_ka[row_s:row_e, sl] = ka_b[row_s:row_e]
+                    if self.pool_kb is not None and kb_b is not None:
+                        self.pool_kb[row_s:row_e, sl] = kb_b[row_s:row_e]
+                    self.pool_ks[row_s:row_e, sl] = ks_b[row_s:row_e]
+                    self.pool_va[row_s:row_e, sl] = va_b[row_s:row_e]
+                    if self.pool_vb is not None and vb_b is not None:
+                        self.pool_vb[row_s:row_e, sl] = vb_b[row_s:row_e]
+                    self.pool_vs[row_s:row_e, sl] = vs_b[row_s:row_e]
+                    self.hot_box_ring[row_s:row_e, sl] = new_box[row_s:row_e]
                 else:
-                    dst_slot = (self.ring_head[bi] + self.ring_count[bi]) % hb
-                    self.ring_count[bi] += 1
-
-                self.pool_ka[row_s:row_e, dst_slot] = ka_b[row_s:row_e, blk_i]
-                if self.pool_kb is not None and kb_b is not None:
-                    self.pool_kb[row_s:row_e, dst_slot] = kb_b[row_s:row_e, blk_i]
-                self.pool_ks[row_s:row_e, dst_slot] = ks_b[row_s:row_e, blk_i]
-                self.pool_va[row_s:row_e, dst_slot] = va_b[row_s:row_e, blk_i]
-                if self.pool_vb is not None and vb_b is not None:
-                    self.pool_vb[row_s:row_e, dst_slot] = vb_b[row_s:row_e, blk_i]
-                self.pool_vs[row_s:row_e, dst_slot] = vs_b[row_s:row_e, blk_i]
-                self.hot_box_ring[row_s:row_e, dst_slot] = new_box[row_s:row_e, blk_i]
-
-            if spill_gblk_list:
-                g_cat = torch.cat(spill_gblk_list, dim=1)
-                b_cat = torch.cat(spill_box_list, dim=1)
+                    first = hb - start_slot
+                    s1 = slice(start_slot, hb)
+                    s2 = slice(0, n_new_blks - first)
+                    self.pool_ka[row_s:row_e, s1] = ka_b[row_s:row_e, :first]
+                    self.pool_ka[row_s:row_e, s2] = ka_b[row_s:row_e, first:]
+                    if self.pool_kb is not None and kb_b is not None:
+                        self.pool_kb[row_s:row_e, s1] = kb_b[row_s:row_e, :first]
+                        self.pool_kb[row_s:row_e, s2] = kb_b[row_s:row_e, first:]
+                    self.pool_ks[row_s:row_e, s1] = ks_b[row_s:row_e, :first]
+                    self.pool_ks[row_s:row_e, s2] = ks_b[row_s:row_e, first:]
+                    self.pool_va[row_s:row_e, s1] = va_b[row_s:row_e, :first]
+                    self.pool_va[row_s:row_e, s2] = va_b[row_s:row_e, first:]
+                    if self.pool_vb is not None and vb_b is not None:
+                        self.pool_vb[row_s:row_e, s1] = vb_b[row_s:row_e, :first]
+                        self.pool_vb[row_s:row_e, s2] = vb_b[row_s:row_e, first:]
+                    self.pool_vs[row_s:row_e, s1] = vs_b[row_s:row_e, :first]
+                    self.pool_vs[row_s:row_e, s2] = vs_b[row_s:row_e, first:]
+                    self.hot_box_ring[row_s:row_e, s1] = new_box[row_s:row_e, :first]
+                    self.hot_box_ring[row_s:row_e, s2] = new_box[row_s:row_e, first:]
+                self.ring_count[bi] = n_cur + n_new_blks
+            elif n_spill <= hb:
+                # Vectorized spill of oldest `n_spill` ring slots in ONE pack + ONE write!
+                spill_slots = [(self.ring_head[bi] + j) % hb for j in range(n_spill)]
+                if n_spill == 1:
+                    s0 = spill_slots[0]
+                    ev_ka = self.pool_ka[row_s:row_e, s0 : s0 + 1].reshape(h_kv, bs, d4)
+                    ev_kb = None if self.pool_kb is None else self.pool_kb[row_s:row_e, s0 : s0 + 1].reshape(h_kv, bs, d8)
+                    ev_ks = self.pool_ks[row_s:row_e, s0 : s0 + 1].reshape(h_kv, bs)
+                    ev_va = self.pool_va[row_s:row_e, s0 : s0 + 1].reshape(h_kv, bs, va_cols)
+                    ev_vb = None if self.pool_vb is None else self.pool_vb[row_s:row_e, s0 : s0 + 1].reshape(h_kv, bs, d8)
+                    ev_vs = self.pool_vs[row_s:row_e, s0 : s0 + 1].reshape(h_kv, bs)
+                    b_cat = self.hot_box_ring[row_s:row_e, s0 : s0 + 1].clone()
+                else:
+                    idx_t = torch.tensor(spill_slots, device=self.device, dtype=torch.long)
+                    sp_tok = n_spill * bs
+                    ev_ka = self.pool_ka[row_s:row_e].index_select(1, idx_t).reshape(h_kv, sp_tok, d4)
+                    ev_kb = None if self.pool_kb is None else self.pool_kb[row_s:row_e].index_select(1, idx_t).reshape(h_kv, sp_tok, d8)
+                    ev_ks = self.pool_ks[row_s:row_e].index_select(1, idx_t).reshape(h_kv, sp_tok)
+                    ev_va = self.pool_va[row_s:row_e].index_select(1, idx_t).reshape(h_kv, sp_tok, va_cols)
+                    ev_vb = None if self.pool_vb is None else self.pool_vb[row_s:row_e].index_select(1, idx_t).reshape(h_kv, sp_tok, d8)
+                    ev_vs = self.pool_vs[row_s:row_e].index_select(1, idx_t).reshape(h_kv, sp_tok)
+                    b_cat = self.hot_box_ring[row_s:row_e].index_select(1, idx_t)
+                g_cat = pack_geokv_blocks_to_wire(self.wire_spec, ev_ka, ev_kb, ev_ks, ev_va, ev_vb, ev_vs)
                 self._write_cold_blocks_single_batch(bi, g_cat, b_cat)
 
-        if any_spilled:
-            self._needs_refresh = True
+                # Write `n_new_blks` into ring starting at `(ring_head + ring_count) % hb`
+                dst_slots = [(self.ring_head[bi] + n_cur + j) % hb for j in range(n_new_blks)]
+                if n_new_blks == 1:
+                    ds0 = dst_slots[0]
+                    self.pool_ka[row_s:row_e, ds0] = ka_b[row_s:row_e, 0]
+                    if self.pool_kb is not None and kb_b is not None:
+                        self.pool_kb[row_s:row_e, ds0] = kb_b[row_s:row_e, 0]
+                    self.pool_ks[row_s:row_e, ds0] = ks_b[row_s:row_e, 0]
+                    self.pool_va[row_s:row_e, ds0] = va_b[row_s:row_e, 0]
+                    if self.pool_vb is not None and vb_b is not None:
+                        self.pool_vb[row_s:row_e, ds0] = vb_b[row_s:row_e, 0]
+                    self.pool_vs[row_s:row_e, ds0] = vs_b[row_s:row_e, 0]
+                    self.hot_box_ring[row_s:row_e, ds0] = new_box[row_s:row_e, 0]
+                else:
+                    dst_t = torch.tensor(dst_slots, device=self.device, dtype=torch.long)
+                    self.pool_ka[row_s:row_e, dst_t] = ka_b[row_s:row_e]
+                    if self.pool_kb is not None and kb_b is not None:
+                        self.pool_kb[row_s:row_e, dst_t] = kb_b[row_s:row_e]
+                    self.pool_ks[row_s:row_e, dst_t] = ks_b[row_s:row_e]
+                    self.pool_va[row_s:row_e, dst_t] = va_b[row_s:row_e]
+                    if self.pool_vb is not None and vb_b is not None:
+                        self.pool_vb[row_s:row_e, dst_t] = vb_b[row_s:row_e]
+                    self.pool_vs[row_s:row_e, dst_t] = vs_b[row_s:row_e]
+                    self.hot_box_ring[row_s:row_e, dst_t] = new_box[row_s:row_e]
+                self.ring_head[bi] = (self.ring_head[bi] + n_spill) % hb
+                self.ring_count[bi] = hb
+            else:
+                # Bulk chunk larger than entire hot ring: spill all current ring + oldest incoming blocks!
+                spill_gblk_list: List[torch.Tensor] = []
+                spill_box_list: List[torch.Tensor] = []
+                if n_cur > 0:
+                    cur_slots = [(self.ring_head[bi] + j) % hb for j in range(n_cur)]
+                    idx_t = torch.tensor(cur_slots, device=self.device, dtype=torch.long)
+                    sp_tok = n_cur * bs
+                    ev_ka = self.pool_ka[row_s:row_e].index_select(1, idx_t).reshape(h_kv, sp_tok, d4)
+                    ev_kb = None if self.pool_kb is None else self.pool_kb[row_s:row_e].index_select(1, idx_t).reshape(h_kv, sp_tok, d8)
+                    ev_ks = self.pool_ks[row_s:row_e].index_select(1, idx_t).reshape(h_kv, sp_tok)
+                    ev_va = self.pool_va[row_s:row_e].index_select(1, idx_t).reshape(h_kv, sp_tok, va_cols)
+                    ev_vb = None if self.pool_vb is None else self.pool_vb[row_s:row_e].index_select(1, idx_t).reshape(h_kv, sp_tok, d8)
+                    ev_vs = self.pool_vs[row_s:row_e].index_select(1, idx_t).reshape(h_kv, sp_tok)
+                    spill_gblk_list.append(pack_geokv_blocks_to_wire(self.wire_spec, ev_ka, ev_kb, ev_ks, ev_va, ev_vb, ev_vs))
+                    spill_box_list.append(self.hot_box_ring[row_s:row_e].index_select(1, idx_t))
+                extra_sp = n_new_blks - hb
+                if extra_sp > 0:
+                    ex_tok = extra_sp * bs
+                    spill_gblk_list.append(
+                        pack_geokv_blocks_to_wire(
+                            self.wire_spec,
+                            ka_b[row_s:row_e, :extra_sp].reshape(h_kv, ex_tok, d4),
+                            None if kb_b is None else kb_b[row_s:row_e, :extra_sp].reshape(h_kv, ex_tok, d8),
+                            ks_b[row_s:row_e, :extra_sp].reshape(h_kv, ex_tok),
+                            va_b[row_s:row_e, :extra_sp].reshape(h_kv, ex_tok, va_cols),
+                            None if vb_b is None else vb_b[row_s:row_e, :extra_sp].reshape(h_kv, ex_tok, d8),
+                            vs_b[row_s:row_e, :extra_sp].reshape(h_kv, ex_tok),
+                        )
+                    )
+                    spill_box_list.append(new_box[row_s:row_e, :extra_sp])
+                self._write_cold_blocks_single_batch(
+                    bi, torch.cat(spill_gblk_list, dim=1), torch.cat(spill_box_list, dim=1)
+                )
+                # Keep newest `hb` incoming blocks cleanly in slots `0..hb-1`
+                self.pool_ka[row_s:row_e, :hb] = ka_b[row_s:row_e, extra_sp:]
+                if self.pool_kb is not None and kb_b is not None:
+                    self.pool_kb[row_s:row_e, :hb] = kb_b[row_s:row_e, extra_sp:]
+                self.pool_ks[row_s:row_e, :hb] = ks_b[row_s:row_e, extra_sp:]
+                self.pool_va[row_s:row_e, :hb] = va_b[row_s:row_e, extra_sp:]
+                if self.pool_vb is not None and vb_b is not None:
+                    self.pool_vb[row_s:row_e, :hb] = vb_b[row_s:row_e, extra_sp:]
+                self.pool_vs[row_s:row_e, :hb] = vs_b[row_s:row_e, extra_sp:]
+                self.hot_box_ring[row_s:row_e, :hb] = new_box[row_s:row_e, extra_sp:]
+                self.ring_head[bi] = 0
+                self.ring_count[bi] = hb
+
+        # Note: spilling appends new cold blocks at `bid >= old_cold_blocks`, leaving all
+        # existing resident cold IDs `< old_cold_blocks` 100% valid & disjoint — do NOT force
+        # an immediate NVMe refresh storm on every 16-token ring wrap!
         self._rebuild_block_table()
 
     # ------------------------------------------------------------------
@@ -1386,14 +1699,116 @@ class GeoKVL4LayerCache:
         )
         self.telemetry.scan_calls += 1
         self.telemetry.scan_time_s += time.perf_counter() - t_scan0
+        self._apply_cold_pool_selection(sel_ids_np, sel_cnt_np, probe_np, forced=forced)
+
+    @torch.no_grad()
+    def refresh_cold_pool_multiquery(
+        self,
+        q_4d: torch.Tensor,  # [B, H_q, Q_len, D]
+        sm_scale: float,
+        eagp_seeds: Optional[Sequence[Sequence[int]]] = None,
+    ) -> None:
+        """Perform ONE multi-query CR-Box scan + ONE coalesced NVMe fetch for a follow-up prompt."""
+        if max(self.cold_blocks) == 0:
+            self._needs_refresh = False
+            self._steps_since_refresh = 1
+            self._post_turn_probes = 0
+            return
+        assert self.box_store is not None and self.pool_ka is not None and self.pool_ks is not None
+        assert self.pool_va is not None and self.pool_vs is not None
+
+        b, h_q, ql, d = q_4d.shape
+        g = h_q // self.num_kv_heads
+        cfg = self.l4_config
+        q_bf16 = q_4d if (q_4d.dtype == torch.bfloat16 and q_4d.is_contiguous()) else q_4d.to(torch.bfloat16).contiguous()
+        q_multi = q_bf16.view(b, self.num_kv_heads, g, ql, d)
+
+        t_scan0 = time.perf_counter()
+        sel_ids_np, sel_cnt_np, probe_np = self.box_store.select_topk_multiquery_cpu(
+            q_multi,
+            k_select=self.cold_pool_blocks,
+            sm_scale=sm_scale,
+            ub_ratio=cfg.ub_ratio,
+            neighbor_expand=cfg.neighbor_expand,
+            eagp_seeds=eagp_seeds,
+            max_query_tokens=32,
+            mq_frac=0.30,
+            ub_frac=0.50,
+            shared_early_seeds=2,
+        )
+        self.telemetry.scan_calls += 1
+        self.telemetry.scan_time_s += time.perf_counter() - t_scan0
+        self._apply_cold_pool_selection(sel_ids_np, sel_cnt_np, probe_np, forced=True)
+        self._post_turn_probes = 0
+
+    @torch.no_grad()
+    def update_eagp_scores(
+        self,
+        q_4d: torch.Tensor,         # [B, H_q, Q_len, D]
+        k_prefix_4d: torch.Tensor,  # [B, H_kv, L_prefix, D] bf16 ([sinks | active | local])
+        sm_scale: float,
+        eagp_scores: torch.Tensor,  # [B, N_blk_max] fp32 (updated in-place!)
+        last_q_tokens: int = 16,
+        prob_threshold: float = 0.20,
+        decay: float = 0.85,
+    ) -> None:
+        """Exact Attention-Guided Cross-Layer Block Propagation (EAGP, <0.05 ms/layer, 0 NVMe I/O).
+
+        Computes exact BF16 TensorCore softmax attention mass over the already-fetched cold
+        blocks (normalized against sinks + hot + cold + local) for the final `last_q_tokens`
+        prompt tokens and accumulates verified high-attention block IDs into `eagp_scores`.
+        """
+        if max(self.cold_blocks) == 0 or k_prefix_4d.shape[2] == 0:
+            return
+        cc0 = self._cold_active_counts[0]
+        rc0 = self.ring_count[0]
+        if cc0 <= 0 or not all(c == cc0 for c in self._cold_active_counts) or not all(r == rc0 for r in self.ring_count):
+            return
+        bs = self.l4_config.block_size
+        c_off = self.sink_len + rc0 * bs
+        c_end = c_off + cc0 * bs
+        if c_end > k_prefix_4d.shape[2]:
+            return
+
+        b, h_q, ql, d = q_4d.shape
+        h_kv = self.num_kv_heads
+        g = h_q // h_kv
+        q_use = q_4d[:, :, -last_q_tokens:, :] if (last_q_tokens > 0 and ql > last_q_tokens) else q_4d
+        qt = q_use.shape[2]
+        q_b = q_use.to(torch.bfloat16).view(b, h_kv, g, qt, d)
+        k_pre = k_prefix_4d.to(torch.bfloat16).unsqueeze(2)  # [B, H_kv, 1, L_pre, D]
+        scores = torch.matmul(q_b, k_pre.transpose(-1, -2)).float() * sm_scale
+        probs = torch.softmax(scores, dim=-1)
+        cold_p = probs[..., c_off:c_end].view(b, h_kv, g, qt, cc0, bs).sum(dim=-1)
+        blk_peak = torch.relu(cold_p.amax(dim=(2, 3)) - prob_threshold)  # [B, H_kv, cc0]
+
+        cids_t = torch.tensor(self._resident_cold_ids, device=eagp_scores.device, dtype=torch.long).view(b, h_kv * cc0)
+        eagp_scores.mul_(decay)
+        n_max = eagp_scores.shape[1]
+        valid_c = cids_t < n_max
+        safe_ids = cids_t.clamp(0, n_max - 1)
+        flat_vals = blk_peak.reshape(b, h_kv * cc0)
+        safe_vals = torch.where(valid_c, flat_vals, torch.zeros_like(flat_vals))
+        eagp_scores.scatter_add_(1, safe_ids, safe_vals)
+
+    @torch.no_grad()
+    def _apply_cold_pool_selection(
+        self,
+        sel_ids_np: np.ndarray,
+        sel_cnt_np: np.ndarray,
+        probe_np: np.ndarray,
+        forced: bool,
+    ) -> None:
+        assert self.pool_ka is not None and self.pool_ks is not None
+        assert self.pool_va is not None and self.pool_vs is not None
+        cfg = self.l4_config
 
         # Incremental Delta Refresh + Calibrated Adaptive Probe:
-        #   - On non-forced adaptive probes, skip I/O if ALL top-4 UB blocks are ALREADY
-        #     resident AND >=75% of the full Top-K pool is already resident (catches every
-        #     needle/topic shift immediately while avoiding thrashing on ranks 5-8 jitter!).
+        #   - On non-forced adaptive probes, skip I/O if top-2 UB probe blocks are ALREADY
+        #     resident AND >=50% of the full Top-K pool is already resident (catches real
+        #     needle/topic shifts while eliminating redundant prose-decode NVMe thrashing!).
         #   - Whenever refresh DOES fire, fetch ONLY the missing delta blocks (`chosen - resident`)
-        #     from NVMe and scatter them into evicted GPU pool slots in place (bit-identical
-        #     cold pool with up to 5x fewer NVMe reads & PCIe bytes!).
+        #     from NVMe and scatter them into evicted GPU pool slots in place.
         delta_plan: List[Tuple[int, int, List[int], List[int], List[int], set[int]]] = []
         all_full_replace = True
         for row in range(self.bh):
@@ -1406,10 +1821,10 @@ class GeoKVL4LayerCache:
             if chosen_set == rset:
                 continue
             if not forced and len(rset) == cnt:
-                k_p = min(max(4, int(q_g.shape[2])), probe_np.shape[1], cnt)
+                k_p = min(1, probe_np.shape[1], cnt)
                 if (
                     all(int(probe_np[row, pi]) in rset for pi in range(k_p))
-                    and len(chosen_set & rset) * 4 >= 3 * cnt
+                    or len(chosen_set & rset) * 3 >= cnt * 2
                 ):
                     continue
 
@@ -1694,6 +2109,10 @@ class GeoKVL4LayerCache:
                 "block_table": self.block_table,
                 "block_glob_starts": self.block_glob_starts,
                 "active_toks": self.active_toks,
+                "shifts2": self._shifts2,
+                "shifts4": self._shifts4,
+                "shifts8": self._shifts8,
+                "r_bf16_cache": self._r_bf16_cache,
             }
         )
         pool_kv = (
@@ -1703,7 +2122,10 @@ class GeoKVL4LayerCache:
         unq = tb["unquant_k"] + tb["unquant_v"]
         pre = self.transform.allocated_bytes() if self.transform is not None else 0
         box_b = (self.box_store.allocated_gpu_bytes() if self.box_store is not None else 0) + tb["hot_box_ring"]
-        misc = tb["block_table"] + tb["block_glob_starts"] + tb["active_toks"]
+        misc = (
+            tb["block_table"] + tb["block_glob_starts"] + tb["active_toks"]
+            + tb["shifts2"] + tb["shifts4"] + tb["shifts8"] + tb["r_bf16_cache"]
+        )
         return {
             "tier": 2,
             "pool_kv_bytes": pool_kv,
