@@ -5,6 +5,10 @@ Features:
   - Seamless Tier-2 execution (CR-Box/GeoBox GPU scan + Direct-I/O NVMe + Paged Stage-1)
     including follow-up multi-token question prefill (`q_len > 1` on a Tier-2 session!)
     without ever materializing full cold BF16 KV tensors.
+    NOTE: Tier-2 multi-token follow-up retrieval selects one shared cold-block set across
+    the follow-up chunk (including later query tokens and cross-layer EAGP hints); it is
+    an **explicitly approximate QA retrieval mode** and must NOT be used for shared prefix
+    reuse, exact prompt log-probability scoring, or speculative verification.
   - Millisecond `save_session(dir)` & `GeoKVL4HFCache.load_session(dir)` cold resume
     via `manifest.json` + `hot_state.safetensors` + zero-copy `.gblk`/`.box` archives.
   - Strict zero-omission memory, Host RAM, NVMe disk, and I/O latency telemetry.
@@ -183,7 +187,7 @@ class GeoKVL4HFCache(Cache):
         return lc
 
     # ------------------------------------------------------------------
-    # HuggingFace `Cache` Contract (transformers 4.45 - 5.27+)
+    # HuggingFace `Cache` Contract (transformers 4.48 - 5.27+)
     # ------------------------------------------------------------------
 
     def __len__(self) -> int:
@@ -286,11 +290,21 @@ class GeoKVL4HFCache(Cache):
         if lc.tier == 1:
             assert lc._v1 is not None
             if not lc.would_promote_to_tier2(t):
-                # Still strictly Tier 1 -> exact GeoKV v1 chunked-prefill dequantize!
+                # Still strictly Tier 1 -> exact GeoKV v1 chunked-prefill semantics!
+                # Preserve exact unquantized [sinks | local | incoming] K/V before committing
+                # a first-flush transform fit so suffix tokens cannot leak into earlier logits.
+                was_unquant = lc._v1.quant_len == 0
+                k_exact: Optional[torch.Tensor] = None
+                v_exact: Optional[torch.Tensor] = None
+                if was_unquant:
+                    k_exact, v_exact = lc._v1.exact_unquant_kv_with_incoming(key_states, value_states)
                 lc.append(key_states, value_states)
                 if layer_idx == 0:
                     self._seen_tokens = lc.get_seq_length()
                 self._tier2_followup_kv.pop(layer_idx, None)
+                if was_unquant:
+                    assert k_exact is not None and v_exact is not None
+                    return k_exact, v_exact
                 return lc._v1.dequantize_all_bf16()
             # Chunk crosses Tier-1 -> Tier-2 boundary: promote ONLY pre-existing tokens now,
             # and defer the new chunk to Tier-2 multi-query follow-up attention (ZERO double-append!).
@@ -312,33 +326,85 @@ class GeoKVL4HFCache(Cache):
         for lc in self.layer_caches.values():
             lc.assert_disjoint_invariants()
 
+    def reset(self) -> None:
+        """Reset cache back to an empty, freshly initialized state (reusable without `close()`).
+
+        Releases all layer caches, closes any open NVMe archives, removes any ephemeral temp
+        directory, and leaves read-only snapshot directories untouched on disk.
+        """
+        if self._closed:
+            raise RuntimeError("Cannot reset a closed GeoKVL4HFCache.")
+        for lc in self.layer_caches.values():
+            lc._fast_plan = None
+            lc._r_bf16_cache = None
+            lc._shifts2 = None
+            lc._shifts4 = None
+            lc._shifts8 = None
+            lc._archive_factory = None
+            lc._gblk_archive = None
+            lc._box_archive = None
+            if lc.box_store is not None:
+                lc.box_store._gpu_wire = None
+                lc.box_store.nvme_archive = None
+        self.layer_caches.clear()
+        self._tier2_followup_kv.clear()
+        self._eagp_scores = None
+        self._eagp_has_signal = False
+        if self._gblk_archive is not None:
+            self._gblk_archive.close()
+            self._gblk_archive = None
+        if self._box_archive is not None:
+            self._box_archive.close()
+            self._box_archive = None
+        if self._temp_dir is not None and self._temp_dir.exists():
+            shutil.rmtree(self._temp_dir, ignore_errors=True)
+            self._temp_dir = None
+        # Never overwrite a read-only loaded snapshot directory if the cache is later reused
+        if self._loaded_read_only:
+            self._storage_dir = None
+        else:
+            self._storage_dir = (
+                pathlib.Path(self.l4_config.storage_dir) if self.l4_config.storage_dir else None
+            )
+        self._seen_tokens = 0
+        self.decode_kernel_calls = 0
+        self.prefill_calls = 0
+        self._step_pad_lens = None
+        self._step_valid_lens = None
+        self._step_mask_parsed = False
+        self._head_dim = None
+        self._batch_size = None
+        self._num_kv_heads = None
+        self._loaded_read_only = False
+        self._index_demoted = False
+
     def crop(self, max_length: int) -> None:
         raise NotImplementedError("GeoKVL4HFCache does not support in-place crop().")
 
     def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
+        # Validate atomically across all layers before mutating any layer!
         for lc in self.layer_caches.values():
-            if lc.tier == 1 and lc._v1 is not None:
-                # Delegate standard v1 beam reorder
-                idx_d = beam_idx.to(device=lc.device, dtype=torch.long)
-                v1 = lc._v1
-                if v1.unquant_k is not None and v1.unquant_v is not None:
-                    v1.unquant_k = v1.unquant_k.index_select(0, idx_d)
-                    v1.unquant_v = v1.unquant_v.index_select(0, idx_d)
-                if v1.k_a is not None:
-                    v1.k_a = v1.k_a.index_select(0, idx_d)
-                if v1.k_b is not None:
-                    v1.k_b = v1.k_b.index_select(0, idx_d)
-                if v1.k_scale is not None:
-                    v1.k_scale = v1.k_scale.index_select(0, idx_d)
-                if v1.v_a is not None:
-                    v1.v_a = v1.v_a.index_select(0, idx_d)
-                if v1.v_b is not None:
-                    v1.v_b = v1.v_b.index_select(0, idx_d)
-                if v1.v_scale is not None:
-                    v1.v_scale = v1.v_scale.index_select(0, idx_d)
-                v1.invalidate_decode_plan()
-            else:
-                raise NotImplementedError("Beam-search reorder_cache in Tier-2 NVMe mode is not supported yet.")
+            if lc.tier != 1 or lc._v1 is None:
+                raise NotImplementedError(
+                    "Batch reorder/selection/repeat in Tier-2 NVMe mode is not supported yet."
+                )
+        idx = beam_idx.to(dtype=torch.long)
+        for lc in self.layer_caches.values():
+            lc.reorder_batch(idx)
+        if self.layer_caches:
+            self._batch_size = next(iter(self.layer_caches.values())).batch_size
+
+    def batch_select_indices(self, indices: torch.Tensor) -> None:
+        self.reorder_cache(indices.to(dtype=torch.long))
+
+    def batch_repeat_interleave(self, repeats: int) -> None:
+        if int(repeats) <= 0:
+            raise ValueError(f"repeats must be positive, got {repeats}")
+        if not self.layer_caches:
+            return
+        cur_b = self.batch_size
+        idx = torch.arange(cur_b, dtype=torch.long).repeat_interleave(int(repeats))
+        self.reorder_cache(idx)
 
     # ------------------------------------------------------------------
     # Persistent Cold-Session Save & Millisecond Resume
@@ -785,6 +851,17 @@ def geokv_l4_attention_forward(
     is_causal: Optional[bool] = None,
     **kwargs: Any,
 ) -> Tuple[torch.Tensor, None]:
+    """Registered HF attention implementation for GeoKV-L4.
+
+    - Tier 1: exact GeoKV v1 dense behavior (`q_len > 1` causal BF16 SDPA, `q_len == 1` fused
+      Triton decode).
+    - Tier 2 (`q_len == 1`): CR-Box scan + Direct-I/O NVMe delta fetch + Paged GeoKV Stage-1.
+    - Tier 2 multi-token follow-up (`q_len > 1` on a spilled/resumed session): **explicitly
+      approximate QA retrieval mode** — selects one shared cold-block pool across the entire
+      follow-up chunk (including later query tokens and cross-layer EAGP hints) to avoid
+      per-token NVMe refresh storms. Do NOT use Tier-2 multi-token follow-up states for
+      prefix reuse, exact prompt scoring, or speculative verification.
+    """
     scale = (1.0 / math.sqrt(float(query.shape[-1]))) if scaling is None else float(scaling)
     cache = _get_active_l4_cache()
 

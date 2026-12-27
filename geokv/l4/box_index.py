@@ -1102,6 +1102,13 @@ class BoxIndexStore:
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Single-pass multi-query CR-Box scan for follow-up prompts (`Q_len > 1`).
 
+        Scope note (approximate QA retrieval mode):
+            Ranks one shared cold-block set across all query tokens in the follow-up chunk
+            (including the final query token and optional cross-layer EAGP hints). Because
+            earlier positions in the follow-up chunk can attend to blocks chosen using later
+            query tokens, this mode is intended ONLY for approximate QA retrieval and NOT
+            for shared prefix reuse, exact prompt scoring, or speculative verification.
+
         Combines:
           1. Optional Exact-Attention-Guided Cross-Layer Propagation (`eagp_seeds`) with
              symmetric `±2` contiguous block expansion (`[0, +1, -1, +2, -2]`) so multi-block

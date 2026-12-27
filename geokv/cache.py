@@ -33,14 +33,22 @@ def parse_attention_mask_bounds(
     attention_mask: torch.Tensor,
     total_len: int,
 ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
-    """Extract per-batch (pad_lens, valid_lens) from a 2D [B, L] binary attention mask.
+    """Extract per-batch (pad_lens, valid_lens) from a 2D [B, L] or 4D [B, H, Q, L] attention mask.
 
-    Supports both left-padded (HF batched generation) and right-padded sequences.
-    Returns (None, None) if all tokens are unmasked so the fast unmasked kernel runs.
+    Supports both left-padded (HF batched generation) and right-padded sequences, provided
+    every batch row's active positions form a single contiguous span `[pad_len, valid_len)`.
+    Raises `ValueError` on non-contiguous interior-masked rows (e.g. `[1, 1, 0, 0, 1]`) or
+    per-head varying 4D masks. Returns `(None, None)` if all tokens are unmasked so the fast
+    unmasked kernel runs.
     """
     if attention_mask.ndim == 4:
-        m = attention_mask[:, 0, -1, :total_len]
-        mask_2d = m if m.dtype == torch.bool else (m >= -1e4)
+        m_all = attention_mask[:, :, -1, :total_len]
+        mask_all = m_all if m_all.dtype == torch.bool else (m_all >= -1e4)
+        if mask_all.shape[1] > 1 and not bool((mask_all == mask_all[:, :1, :]).all()):
+            raise ValueError(
+                "Per-head varying 4D attention_mask is unsupported by fused GeoKV bounds."
+            )
+        mask_2d = mask_all[:, 0, :]
     elif attention_mask.ndim == 2:
         m = attention_mask[:, :total_len]
         mask_2d = m if m.dtype == torch.bool else (m != 0)
@@ -57,6 +65,14 @@ def parse_attention_mask_bounds(
     last_valid_plus1 = torch.where(mask_2d, idx + 1, torch.zeros_like(idx)).amax(dim=1)
     pad_lens = torch.where(has_any, first_valid, torch.zeros_like(first_valid)).to(torch.int32)
     valid_lens = torch.where(has_any, last_valid_plus1, torch.zeros_like(last_valid_plus1)).to(torch.int32)
+
+    active_counts = mask_2d.to(torch.int32).sum(dim=1)
+    expected_counts = valid_lens - pad_lens
+    if not bool((active_counts == expected_counts).all()):
+        raise ValueError(
+            "Non-contiguous attention_mask is unsupported by fused GeoKV bounds "
+            "(found masked interior positions inside [pad_len, valid_len))."
+        )
     return pad_lens, valid_lens
 
 
@@ -118,22 +134,104 @@ class GeoKVLayerCache:
         self.v_b: Optional[torch.Tensor] = None
         self.v_scale: Optional[torch.Tensor] = None
 
-        if max_quant_capacity > 0:
-            self._ensure_quant_capacity(max_quant_capacity)
-
         self.transform: Optional[LayerTransformTorch] = None
         self._sink_offsets: Optional[torch.Tensor] = None  # [B] int32 for left-padded batches
         self._pad_lens: Optional[torch.Tensor] = None      # [B] int32 initial left-pad lengths
         self.total_len = 0
-        self._dev_idx: int = torch.cuda.current_device() if device.index is None else int(device.index)
-        self._sm_count: int = torch.cuda.get_device_properties(device).multi_processor_count
+        self._dev_idx: int = (
+            (torch.cuda.current_device() if device.index is None else int(device.index))
+            if device.type == "cuda"
+            else 0
+        )
+        self._sm_count: int = (
+            torch.cuda.get_device_properties(device).multi_processor_count
+            if device.type == "cuda"
+            else 1
+        )
         self._scratch_pool: DeviceScratchPool = DeviceScratchPool.get(device)
         self._buf_version: int = 0
         self._fast_plan: Optional[Tuple] = None
 
+        if max_quant_capacity > 0:
+            self._ensure_quant_capacity(max_quant_capacity)
+
     def invalidate_decode_plan(self) -> None:
         self._buf_version += 1
         self._fast_plan = None
+
+    @torch.no_grad()
+    def reorder_batch(self, indices: torch.Tensor) -> None:
+        """Remap ALL per-batch state (packed buffers, unquant tail/sinks, transform,
+        sink offsets, pad lengths, and batch_size) according to `indices`."""
+        idx_d = indices.to(device=self.device, dtype=torch.long).reshape(-1)
+        new_b = int(idx_d.numel())
+        if new_b == 0:
+            raise ValueError("Cannot reorder GeoKVLayerCache to an empty batch (0 indices).")
+        if int(idx_d.min().item()) < 0 or int(idx_d.max().item()) >= self.batch_size:
+            raise IndexError(
+                f"Batch reorder index out of range [0, {self.batch_size})"
+            )
+        if self.unquant_k is not None and self.unquant_v is not None:
+            self.unquant_k = self.unquant_k.index_select(0, idx_d).contiguous()
+            self.unquant_v = self.unquant_v.index_select(0, idx_d).contiguous()
+        if self.k_a is not None:
+            self.k_a = self.k_a.index_select(0, idx_d).contiguous()
+        if self.k_b is not None:
+            self.k_b = self.k_b.index_select(0, idx_d).contiguous()
+        if self.k_scale is not None:
+            self.k_scale = self.k_scale.index_select(0, idx_d).contiguous()
+        if self.v_a is not None:
+            self.v_a = self.v_a.index_select(0, idx_d).contiguous()
+        if self.v_b is not None:
+            self.v_b = self.v_b.index_select(0, idx_d).contiguous()
+        if self.v_scale is not None:
+            self.v_scale = self.v_scale.index_select(0, idx_d).contiguous()
+        if self._sink_offsets is not None:
+            self._sink_offsets = self._sink_offsets.index_select(0, idx_d).contiguous()
+        if self._pad_lens is not None:
+            self._pad_lens = self._pad_lens.index_select(0, idx_d).contiguous()
+        if self.transform is not None:
+            tf = self.transform
+            for attr in ("mu_k", "mu_v", "s_k", "s_v", "m_k_q_perm", "m_v_out_perm", "a_k_inv"):
+                val = getattr(tf, attr)
+                if val is not None:
+                    setattr(tf, attr, val.index_select(0, idx_d).contiguous())
+        self.batch_size = new_b
+        self.invalidate_decode_plan()
+
+    @torch.no_grad()
+    def exact_unquant_kv_with_incoming(
+        self,
+        k_new: torch.Tensor,
+        v_new: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Concatenate still-exact `[sinks | local | incoming]` K/V before the first flush.
+
+        Requires `self.quant_len == 0` (all prior tokens still reside unquantized in
+        `unquant_k`/`unquant_v`). Used by chunked prefill so a continuation chunk that
+        triggers the first transform fit attends over exact K/V rather than suffix-fitted
+        quantized reconstructions.
+        """
+        assert self.quant_len == 0, "exact_unquant_kv_with_incoming requires quant_len == 0"
+        assert self._sink_offsets is None or bool((self._sink_offsets == 0).all())
+        parts_k = []
+        parts_v = []
+        if self.sink_len > 0 and self.unquant_k is not None and self.unquant_v is not None:
+            parts_k.append(self.unquant_k[:, :, : self.sink_len, :].to(device=k_new.device, dtype=k_new.dtype))
+            parts_v.append(self.unquant_v[:, :, : self.sink_len, :].to(device=v_new.device, dtype=v_new.dtype))
+        if self.local_len > 0 and self.unquant_k is not None and self.unquant_v is not None:
+            loc_s = self.sink_cap
+            parts_k.append(
+                self.unquant_k[:, :, loc_s : loc_s + self.local_len, :].to(device=k_new.device, dtype=k_new.dtype)
+            )
+            parts_v.append(
+                self.unquant_v[:, :, loc_s : loc_s + self.local_len, :].to(device=v_new.device, dtype=v_new.dtype)
+            )
+        parts_k.append(k_new)
+        parts_v.append(v_new)
+        if len(parts_k) == 1:
+            return k_new, v_new
+        return torch.cat(parts_k, dim=2), torch.cat(parts_v, dim=2)
 
     @property
     def sink_k(self) -> Optional[torch.Tensor]:

@@ -2,7 +2,7 @@
 
 Integrates GeoKV seamlessly with HuggingFace `Qwen2ForCausalLM`, `LlamaForCausalLM`,
 `MistralForCausalLM`, and any model using `ALL_ATTENTION_FUNCTIONS` across
-`transformers` 4.45–5.x:
+`transformers` 4.48–5.x:
 
   - Prefill (`q_len > 1`, including chunked prefill): executes exact BF16 causal
     SDPA (with automatic memory-safe Q-tiling when Flash/cuDNN is unavailable on
@@ -194,7 +194,7 @@ def _prefill_sdpa_memory_safe(
 class GeoKVHFCache(Cache):
     """Drop-in HuggingFace `Cache` backed by per-layer `GeoKVLayerCache` compressed KV stores.
 
-    Compatible with both `transformers` 4.45+ and 5.x (`past_key_values` / `cache`).
+    Compatible with both `transformers` 4.48+ and 5.x (`past_key_values` / `cache`).
     """
 
     def __init__(
@@ -316,6 +316,15 @@ class GeoKVHFCache(Cache):
             )
             self.layer_caches[layer_idx] = lc
 
+        # Preserve exact unquantized [sinks | local | incoming] K/V BEFORE committing any
+        # first-flush transform fit on a continuation chunk so suffix tokens cannot leak into
+        # earlier positions' logits through transform statistics.
+        was_unquant_continuation = t > 1 and prev_len > 0 and lc.quant_len == 0
+        k_exact: Optional[torch.Tensor] = None
+        v_exact: Optional[torch.Tensor] = None
+        if was_unquant_continuation:
+            k_exact, v_exact = lc.exact_unquant_kv_with_incoming(key_states, value_states)
+
         pad_for_append = self._step_pad_lens if (prev_len == 0 and self._step_pad_lens is not None) else None
         lc.append(
             key_states,
@@ -336,9 +345,26 @@ class GeoKVHFCache(Cache):
             self._last_was_chunked_prefill[layer_idx] = False
             return key_states, value_states
 
-        # Subsequent chunk of chunked prefill: transiently reconstruct this ONE layer for causal SDPA
+        if was_unquant_continuation:
+            assert k_exact is not None and v_exact is not None
+            self._last_was_chunked_prefill[layer_idx] = True
+            return k_exact, v_exact
+
+        # Subsequent chunk of chunked prefill (transform already fixed on earlier chunks):
+        # transiently reconstruct this ONE layer for causal SDPA.
         self._last_was_chunked_prefill[layer_idx] = True
         return lc.dequantize_all_bf16()
+
+    def reset(self) -> None:
+        """Reset cache back to an empty, freshly initialized state."""
+        self.layer_caches.clear()
+        self._last_was_chunked_prefill.clear()
+        self.decode_kernel_calls = 0
+        self.prefill_calls = 0
+        self._seen_tokens = 0
+        self._step_pad_lens = None
+        self._step_valid_lens = None
+        self._step_mask_parsed = False
 
     def crop(self, max_length: int) -> None:
         raise NotImplementedError("GeoKVHFCache does not currently support in-place crop().")
@@ -346,31 +372,19 @@ class GeoKVHFCache(Cache):
     def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
         idx = beam_idx.to(dtype=torch.long)
         for lc in self.layer_caches.values():
-            idx_d = idx.to(lc.device)
-            if lc.unquant_k is not None and lc.unquant_v is not None:
-                lc.unquant_k = lc.unquant_k.index_select(0, idx_d)
-                lc.unquant_v = lc.unquant_v.index_select(0, idx_d)
-            if lc.k_a is not None:
-                lc.k_a = lc.k_a.index_select(0, idx_d)
-            if lc.k_b is not None:
-                lc.k_b = lc.k_b.index_select(0, idx_d)
-            if lc.k_scale is not None:
-                lc.k_scale = lc.k_scale.index_select(0, idx_d)
-            if lc.v_a is not None:
-                lc.v_a = lc.v_a.index_select(0, idx_d)
-            if lc.v_b is not None:
-                lc.v_b = lc.v_b.index_select(0, idx_d)
-            if lc.v_scale is not None:
-                lc.v_scale = lc.v_scale.index_select(0, idx_d)
-            if lc._sink_offsets is not None:
-                lc._sink_offsets = lc._sink_offsets.index_select(0, idx_d)
-            if lc.transform is not None:
-                tf = lc.transform
-                for attr in ("mu_k", "mu_v", "s_k", "s_v", "m_k_q_perm", "m_v_out_perm", "a_k_inv"):
-                    val = getattr(tf, attr)
-                    if val is not None:
-                        setattr(tf, attr, val.index_select(0, idx_d))
-            lc.invalidate_decode_plan()
+            lc.reorder_batch(idx)
+
+    def batch_select_indices(self, indices: torch.Tensor) -> None:
+        self.reorder_cache(indices.to(dtype=torch.long))
+
+    def batch_repeat_interleave(self, repeats: int) -> None:
+        if int(repeats) <= 0:
+            raise ValueError(f"repeats must be positive, got {repeats}")
+        if not self.layer_caches:
+            return
+        cur_b = self.batch_size
+        idx = torch.arange(cur_b, dtype=torch.long).repeat_interleave(int(repeats))
+        self.reorder_cache(idx)
 
     def measure_allocated_memory(self) -> MemoryBreakdown:
         """Exact model-wide allocated GPU KV memory across ALL layers + shared assets + scratch (counted ONCE)."""

@@ -310,6 +310,29 @@ class GeoKVL4LayerCache:
         self._buf_version += 1
         self._fast_plan = None
 
+    @torch.no_grad()
+    def reorder_batch(self, indices: torch.Tensor) -> None:
+        """Remap Tier-1 per-batch state via the shared `GeoKVLayerCache.reorder_batch` helper.
+
+        Raises `NotImplementedError` once the layer has promoted to Tier-2 NVMe mode.
+        """
+        if self.tier != 1 or self._v1 is None:
+            raise NotImplementedError(
+                "Batch reorder/selection/repeat in Tier-2 NVMe mode is not supported yet."
+            )
+        self._v1.reorder_batch(indices)
+        new_b = self._v1.batch_size
+        self.batch_size = new_b
+        self.bh = new_b * self.num_kv_heads
+        self.quant_base_offset = [0] * new_b
+        self.ring_head = [0] * new_b
+        self.ring_count = [0] * new_b
+        self.cold_blocks = [0] * new_b
+        self._cold_active_counts = [0] * self.bh
+        self._resident_cold_ids = [[] for _ in range(self.bh)]
+        self._resident_cold_sets = [set() for _ in range(self.bh)]
+        self.invalidate_decode_plan()
+
     def assert_disjoint_invariants(self) -> None:
         """Assert strict mathematical disjointness across [Sinks | NVMe Cold | GPU Hot | BF16 Local]."""
         if self.tier == 1:
@@ -1550,8 +1573,10 @@ class GeoKVL4LayerCache:
                     self.hot_box_ring[row_s:row_e, s1] = new_box[row_s:row_e, :first]
                     self.hot_box_ring[row_s:row_e, s2] = new_box[row_s:row_e, first:]
                 self.ring_count[bi] = n_cur + n_new_blks
-            elif n_spill <= hb:
-                # Vectorized spill of oldest `n_spill` ring slots in ONE pack + ONE write!
+            elif n_spill <= n_cur:
+                # Fast ring spill: only valid when every evicted slot is live (`n_spill <= n_cur`,
+                # equivalently `n_new_blks <= hb` so `dst_slots` never overlaps surviving slots).
+                # Vectorized spill of oldest `n_spill` live ring slots in ONE pack + ONE write!
                 spill_slots = [(self.ring_head[bi] + j) % hb for j in range(n_spill)]
                 if n_spill == 1:
                     s0 = spill_slots[0]
@@ -1708,7 +1733,16 @@ class GeoKVL4LayerCache:
         sm_scale: float,
         eagp_seeds: Optional[Sequence[Sequence[int]]] = None,
     ) -> None:
-        """Perform ONE multi-query CR-Box scan + ONE coalesced NVMe fetch for a follow-up prompt."""
+        """Perform ONE multi-query CR-Box scan + ONE coalesced NVMe fetch for a follow-up prompt.
+
+        Scope note (approximate QA retrieval mode):
+            This selects a single shared cold-block set using the entire follow-up chunk
+            (including later query tokens and optional cross-layer EAGP hints). Because
+            earlier positions in the follow-up chunk attend over that shared block set,
+            this is an **explicitly approximate QA retrieval mode** — do NOT use Tier-2
+            multi-token follow-up states for shared prefix reuse, exact prompt log-prob
+            scoring, or speculative verification.
+        """
         if max(self.cold_blocks) == 0:
             self._needs_refresh = False
             self._steps_since_refresh = 1
