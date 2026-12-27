@@ -109,33 +109,51 @@ def bench_bf16_sdpa_best(
     h_kv = k.shape[1]
     g = h_q // h_kv
 
+    def _try_bench_cgraph(fn_call) -> float | None:
+        try:
+            fn_call()
+            torch.cuda.synchronize()
+            cg_b = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(cg_b):
+                _ = fn_call()
+            t_cg, _ = bench_cuda_us(lambda: cg_b.replay(), warmup=12, iters=60)
+            del cg_b
+            return round(t_cg, 2)
+        except Exception:
+            return None
+
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         # 1. Explicit native GQA probes across ALL fused PyTorch backends (never silently fall back to MATH!)
+        #    Benchmark BOTH eager and CUDA-graph execution independently for every candidate backend.
         for bname, bk in (
             ("cudnn_gqa", SDPBackend.CUDNN_ATTENTION),
             ("flash_gqa", SDPBackend.FLASH_ATTENTION),
             ("efficient_gqa", SDPBackend.EFFICIENT_ATTENTION),
         ):
             try:
-                with sdpa_kernel(bk):
-                    t_us, _ = bench_cuda_us(
-                        lambda: F.scaled_dot_product_attention(q, k, v, enable_gqa=True),
-                        warmup=12,
-                        iters=60,
-                    )
+                def _run_bk(backend=bk):
+                    with sdpa_kernel(backend):
+                        return F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
+
+                t_us, _ = bench_cuda_us(_run_bk, warmup=12, iters=60)
                 results[f"{bname}_us"] = round(t_us, 2)
+                t_cg = _try_bench_cgraph(_run_bk)
+                if t_cg is not None:
+                    results[f"{bname}_cgraph_us"] = t_cg
             except Exception as exc:
                 results[f"{bname}_err"] = str(exc)[:120]
 
         # 2. Default auto-dispatch with enable_gqa=True
         try:
-            t_auto, _ = bench_cuda_us(
-                lambda: F.scaled_dot_product_attention(q, k, v, enable_gqa=True),
-                warmup=10,
-                iters=40,
-            )
+            def _run_auto():
+                return F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
+
+            t_auto, _ = bench_cuda_us(_run_auto, warmup=10, iters=40)
             results["auto_gqa_us"] = round(t_auto, 2)
+            t_auto_cg = _try_bench_cgraph(_run_auto)
+            if t_auto_cg is not None:
+                results["auto_gqa_cgraph_us"] = t_auto_cg
         except Exception as exc:
             results["auto_gqa_err"] = str(exc)[:120]
 
@@ -152,20 +170,26 @@ def bench_bf16_sdpa_best(
                     ("efficient_exp", SDPBackend.EFFICIENT_ATTENTION),
                 ):
                     try:
-                        with sdpa_kernel(bk):
-                            t_exp, _ = bench_cuda_us(
-                                lambda: F.scaled_dot_product_attention(q, k_exp, v_exp),
-                                warmup=8,
-                                iters=40,
-                            )
+                        def _run_exp(backend=bk):
+                            with sdpa_kernel(backend):
+                                return F.scaled_dot_product_attention(q, k_exp, v_exp)
+
+                        t_exp, _ = bench_cuda_us(_run_exp, warmup=8, iters=40)
                         results[f"{bname}_us"] = round(t_exp, 2)
+                        t_exp_cg = _try_bench_cgraph(_run_exp)
+                        if t_exp_cg is not None:
+                            results[f"{bname}_cgraph_us"] = t_exp_cg
                     except Exception:
                         pass
                 del k_exp, v_exp
             except Exception as exc:
                 results["expanded_err"] = str(exc)[:120]
 
-    valid = {k_n: v_n for k_n, v_n in results.items() if k_n.endswith("_us") and isinstance(v_n, (int, float))}
+    valid = {
+        k_n: v_n
+        for k_n, v_n in results.items()
+        if k_n.endswith("_us") and not k_n.endswith("_cgraph_us") and isinstance(v_n, (int, float))
+    }
     if valid:
         best_backend = min(valid, key=valid.get)  # type: ignore[arg-type]
         best_us = float(valid[best_backend])
@@ -173,45 +197,25 @@ def bench_bf16_sdpa_best(
         best_backend = None
         best_us = None
 
-    # Also capture the winning BF16 SDPA backend in a CUDA Graph for apples-to-apples CGraph comparison!
-    best_cgraph_us = None
-    if best_backend is not None:
-        bk_map = {
-            "cudnn_gqa_us": (SDPBackend.CUDNN_ATTENTION, False),
-            "flash_gqa_us": (SDPBackend.FLASH_ATTENTION, False),
-            "efficient_gqa_us": (SDPBackend.EFFICIENT_ATTENTION, False),
-            "auto_gqa_us": (None, False),
-            "cudnn_exp_us": (SDPBackend.CUDNN_ATTENTION, True),
-            "flash_exp_us": (SDPBackend.FLASH_ATTENTION, True),
-            "efficient_exp_us": (SDPBackend.EFFICIENT_ATTENTION, True),
-        }
-        bk_sel, is_exp = bk_map.get(best_backend, (None, False))
-        if not is_exp:
-            try:
-                def _run_best():
-                    if bk_sel is not None:
-                        with sdpa_kernel(bk_sel):
-                            return F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
-                    return F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
-
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", UserWarning)
-                    _run_best()
-                    torch.cuda.synchronize()
-                    cg_b = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(cg_b):
-                        _ = _run_best()
-                    t_cg, _ = bench_cuda_us(lambda: cg_b.replay(), warmup=12, iters=60)
-                    best_cgraph_us = round(t_cg, 2)
-                    del cg_b
-            except Exception:
-                best_cgraph_us = None
+    # Select the strictly fastest CUDA-graph BF16 backend independently of the eager winner!
+    valid_cg = {
+        k_n: v_n
+        for k_n, v_n in results.items()
+        if k_n.endswith("_cgraph_us") and isinstance(v_n, (int, float))
+    }
+    if valid_cg:
+        best_cgraph_backend = min(valid_cg, key=valid_cg.get)  # type: ignore[arg-type]
+        best_cgraph_us = float(valid_cg[best_cgraph_backend])
+    else:
+        best_cgraph_backend = None
+        best_cgraph_us = None
 
     bf16_bytes = int((k.numel() + v.numel()) * k.element_size())
     bf16_bw = round((bf16_bytes / (best_us * 1e-6)) / 1e9, 2) if (best_us and best_us > 0) else None
     return {
         "best_backend": best_backend,
         "best_us": best_us,
+        "best_cgraph_backend": best_cgraph_backend,
         "best_cgraph_us": best_cgraph_us,
         "bf16_kv_bytes": bf16_bytes,
         "bf16_effective_bw_gbs": bf16_bw,
