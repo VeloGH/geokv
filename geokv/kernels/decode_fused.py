@@ -29,7 +29,10 @@ batched decoding (including per-batch exact attention sink offsets).
 from __future__ import annotations
 
 import functools
-from typing import Any, Dict, Optional, Tuple
+import itertools
+import threading
+import weakref
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import triton
@@ -106,42 +109,80 @@ def clear_direct_kernel_cache() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Reusable Per-Device Scratch Workspace (shared across all layers, zero allocs!)
+# Isolated Per-Stream / Per-Execution & Graph-Private Scratch Workspaces
 # ---------------------------------------------------------------------------
 
-class DeviceScratchPool:
-    """Shared per-device scratch buffers (part_o, part_lse) grown on demand.
+_NEXT_WORKSPACE_ID = itertools.count(1)
 
-    Shared once across ALL layers of a model and counted honestly in memory accounting.
-    (Fusing Q-rotation directly into Stage 1 eliminates the `q_rot` buffer completely.)
+
+def _current_stream_id(device: torch.device) -> int:
+    if device.type != "cuda":
+        return 0
+    dev_idx = torch.cuda.current_device() if device.index is None else int(device.index)
+    if _HAS_RAW_STREAM:
+        return int(torch._C._cuda_getCurrentRawStream(dev_idx))
+    return int(torch.cuda.current_stream(device).cuda_stream)
+
+
+def _is_stream_capturing(device: torch.device) -> bool:
+    if device.type != "cuda":
+        return False
+    return bool(torch.cuda.is_current_stream_capturing())
+
+
+class ScratchWorkspace:
+    """Isolated scratch buffers (`part_o`, `part_lse`) for one stream or execution context.
+
+    Sequential layers on the same stream safely reuse one `ScratchWorkspace` with zero
+    extra memory. If an explicit workspace is reused across different CUDA streams, it
+    waits on a recorded CUDA event before recycling so overlapping executions never race.
     """
 
-    _pools: Dict[str, "DeviceScratchPool"] = {}
-
-    def __init__(self, device: torch.device) -> None:
+    def __init__(self, device: torch.device, is_explicit: bool = False) -> None:
         self.device = device
+        self.workspace_id: int = next(_NEXT_WORKSPACE_ID)
+        self.is_explicit = is_explicit
         self._part_o: Optional[torch.Tensor] = None
         self._part_lse: Optional[torch.Tensor] = None
+        self._last_stream_id: Optional[int] = None
+        self._last_event: Optional[torch.cuda.Event] = None
 
-    @classmethod
-    def get(cls, device: torch.device) -> "DeviceScratchPool":
-        key = canonical_device_key(device)
-        if key not in cls._pools:
-            cls._pools[key] = cls(device)
-        return cls._pools[key]
+    def _wait_if_cross_stream(self) -> None:
+        if not self.is_explicit or self.device.type != "cuda" or _is_stream_capturing(self.device):
+            return
+        cur_stream = torch.cuda.current_stream(self.device)
+        cur_id = int(cur_stream.cuda_stream)
+        if (
+            self._last_event is not None
+            and self._last_stream_id is not None
+            and self._last_stream_id != cur_id
+        ):
+            cur_stream.wait_event(self._last_event)
 
-    @classmethod
-    def reset(cls, device: torch.device) -> None:
-        """Release cached scratch buffers for `device` (useful between isolated benchmark cases)."""
-        key = canonical_device_key(device)
-        pool = cls._pools.get(key)
-        if pool is not None:
-            pool._part_o = None
-            pool._part_lse = None
+    def record_usage(self) -> None:
+        if not self.is_explicit or self.device.type != "cuda" or _is_stream_capturing(self.device):
+            return
+        cur_stream = torch.cuda.current_stream(self.device)
+        ev = torch.cuda.Event()
+        ev.record(cur_stream)
+        self._last_event = ev
+        self._last_stream_id = int(cur_stream.cuda_stream)
+
+    def wait_and_reset(self) -> None:
+        if self._last_event is not None and self.device.type == "cuda":
+            try:
+                self._last_event.synchronize()
+            except Exception:
+                pass
+        self._last_event = None
+        self._last_stream_id = None
+        self._part_o = None
+        self._part_lse = None
 
     def get_buffers(
         self, bh: int, splits: int, g: int, d: int
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        self._wait_if_cross_stream()
         need_po = bh * splits * g * d
         if self._part_o is None or self._part_o.numel() < need_po:
             self._part_o = torch.empty((need_po,), device=self.device, dtype=torch.float32)
@@ -153,12 +194,137 @@ class DeviceScratchPool:
             self._part_lse[:need_plse].view(bh, splits, g),
         )
 
+    def tensors(self) -> Dict[str, Optional[torch.Tensor]]:
+        return {
+            f"ws{self.workspace_id}_part_o": self._part_o,
+            f"ws{self.workspace_id}_part_lse": self._part_lse,
+        }
+
     def allocated_bytes(self) -> int:
-        return sum(
-            measure_torch_tensor_bytes(
-                {"part_o": self._part_o, "part_lse": self._part_lse}
-            ).values()
-        )
+        return sum(measure_torch_tensor_bytes(self.tensors()).values())
+
+
+class DeviceScratchPool:
+    """Per-device manager of isolated per-stream, explicit, and CUDA-Graph-private scratch workspaces.
+
+    - Eager execution on a single stream reuses ONE `ScratchWorkspace` across all 28–80 layers.
+    - Overlapping eager executions on distinct CUDA streams automatically receive distinct
+      stream-scoped `ScratchWorkspace` instances (zero shared-buffer races).
+    - During CUDA Graph capture (`torch.cuda.is_current_stream_capturing()`), scratch tensors
+      are allocated inside the active graph's private memory pool so concurrently replaying
+      graphs have strictly disjoint, graph-lifetime-owned GPU addresses while still reusing
+      a single address across sequential layers/decodes inside each graph.
+    - `allocated_bytes()` and `live_tensors()` account for ALL simultaneously live workspaces.
+    """
+
+    _pools: Dict[str, "DeviceScratchPool"] = {}
+    _lock = threading.Lock()
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self._ws_lock = threading.Lock()
+        self._stream_workspaces: Dict[int, ScratchWorkspace] = {}
+        self._explicit_workspaces: "weakref.WeakSet[ScratchWorkspace]" = weakref.WeakSet()
+
+    @classmethod
+    def get(cls, device: torch.device) -> "DeviceScratchPool":
+        key = canonical_device_key(device)
+        pool = cls._pools.get(key)
+        if pool is None:
+            with cls._lock:
+                pool = cls._pools.get(key)
+                if pool is None:
+                    pool = cls(device)
+                    cls._pools[key] = pool
+        return pool
+
+    @classmethod
+    def reset(cls, device: torch.device) -> None:
+        """Synchronize device and release all cached scratch workspaces for `device`."""
+        key = canonical_device_key(device)
+        pool = cls._pools.get(key)
+        if pool is not None:
+            if device.type == "cuda" and not _is_stream_capturing(device):
+                torch.cuda.synchronize(device)
+            with pool._ws_lock:
+                for ws in pool._stream_workspaces.values():
+                    ws.wait_and_reset()
+                pool._stream_workspaces.clear()
+                for ws in list(pool._explicit_workspaces):
+                    ws.wait_and_reset()
+
+    def create_workspace(self) -> ScratchWorkspace:
+        """Create an explicitly owned, isolated `ScratchWorkspace` tracked by memory reporting."""
+        ws = ScratchWorkspace(self.device, is_explicit=True)
+        with self._ws_lock:
+            self._explicit_workspaces.add(ws)
+        return ws
+
+    def get_workspace(
+        self,
+        stream_id: Optional[int] = None,
+        workspace: Optional[ScratchWorkspace] = None,
+    ) -> ScratchWorkspace:
+        """Return the caller-supplied workspace or the active stream's isolated workspace."""
+        if workspace is not None:
+            return workspace
+        sid = _current_stream_id(self.device) if stream_id is None else int(stream_id)
+        ws = self._stream_workspaces.get(sid)
+        if ws is None:
+            with self._ws_lock:
+                ws = self._stream_workspaces.get(sid)
+                if ws is None:
+                    ws = ScratchWorkspace(self.device, is_explicit=False)
+                    self._stream_workspaces[sid] = ws
+        return ws
+
+    @property
+    def _part_o(self) -> Optional[torch.Tensor]:
+        ws = self._stream_workspaces.get(_current_stream_id(self.device))
+        return None if ws is None else ws._part_o
+
+    @property
+    def _part_lse(self) -> Optional[torch.Tensor]:
+        ws = self._stream_workspaces.get(_current_stream_id(self.device))
+        return None if ws is None else ws._part_lse
+
+    def get_buffers(
+        self,
+        bh: int,
+        splits: int,
+        g: int,
+        d: int,
+        workspace: Optional[ScratchWorkspace] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Acquire `(part_o, part_lse)` isolated to the active execution/stream/graph."""
+        if workspace is not None:
+            return workspace.get_buffers(bh, splits, g, d)
+        if _is_stream_capturing(self.device):
+            # Allocate inside the capturing CUDA Graph's private memory pool:
+            # PyTorch reuses a single address across sequential calls within this graph,
+            # keeps it alive for the graph's lifetime, and isolates it from all other graphs/streams.
+            part_o = torch.empty((bh, splits, g, d), device=self.device, dtype=torch.float32)
+            part_lse = torch.empty((bh, splits, g), device=self.device, dtype=torch.float32)
+            return part_o, part_lse
+        ws = self.get_workspace()
+        return ws.get_buffers(bh, splits, g, d)
+
+    def live_tensors(self) -> Dict[str, Optional[torch.Tensor]]:
+        """Return a dict of all tensors held by every simultaneously live workspace on this device."""
+        out: Dict[str, Optional[torch.Tensor]] = {}
+        with self._ws_lock:
+            for ws in self._stream_workspaces.values():
+                out.update(ws.tensors())
+            for ws in list(self._explicit_workspaces):
+                out.update(ws.tensors())
+        return out
+
+    def live_workspace_count(self) -> int:
+        with self._ws_lock:
+            return len(self._stream_workspaces) + len(self._explicit_workspaces)
+
+    def allocated_bytes(self) -> int:
+        return sum(measure_torch_tensor_bytes(self.live_tensors()).values())
 
 
 # ---------------------------------------------------------------------------
@@ -1204,6 +1370,8 @@ def geokv_fused_decode_e2e(
     pad_lens: Optional[torch.Tensor] = None,      # [B] int32 (optional left-pad count)
     valid_lens: Optional[torch.Tensor] = None,    # [B] int32 (optional effective end len)
     sink_offsets: Optional[torch.Tensor] = None,  # [B] int32 (optional per-batch sink start idx)
+    workspace: Optional[ScratchWorkspace] = None, # optional explicit isolated scratch workspace
+    scratch_ptrs_out: Optional[List[Tuple[int, int]]] = None,
 ) -> torch.Tensor:
     """Execute complete end-to-end GeoKV decode in <= 2 kernel launches -> [B, H_kv, G, D] bf16."""
     global _DIRECT_DISPATCH_SUPPORTED
@@ -1309,7 +1477,9 @@ def geokv_fused_decode_e2e(
     assert transform is not None
     splits = choose_num_splits(b, h_kv, quant_len, device) if num_splits is None else int(num_splits)
     pool = DeviceScratchPool.get(device)
-    part_o, part_lse = pool.get_buffers(bh, splits, g, d)
+    part_o, part_lse = pool.get_buffers(bh, splits, g, d, workspace=workspace)
+    if scratch_ptrs_out is not None:
+        scratch_ptrs_out.append((int(part_o.data_ptr()), int(part_lse.data_ptr())))
 
     is_matrix = transform.mode in ("geom_kv", "geom_qkv")
     if is_matrix:
@@ -1596,6 +1766,9 @@ def geokv_fused_decode_e2e(
             if entry is not None:
                 _DIRECT_STAGE2_CACHE[s2_key] = entry
 
+    if workspace is not None:
+        workspace.record_usage()
+
     return out.view(b, h_kv, g, d)
 
 
@@ -1605,9 +1778,16 @@ def try_build_fast_decode_plan(
     splits: int,
     l_bucket: int,
     has_unquant: bool,
+    workspace: Optional[ScratchWorkspace] = None,
 ) -> Optional[Tuple[Any, ...]]:
-    """Build a zero-churn per-layer cached launch plan after Stage 1 & 2 are compiled."""
+    """Build a zero-churn per-layer cached launch plan after Stage 1 & 2 are compiled.
+
+    Plans are bound to `(stream_id, workspace_id)` and are NEVER built during CUDA Graph
+    capture (capture uses graph-private pool buffers via direct dispatch).
+    """
     if not _DIRECT_DISPATCH_SUPPORTED or _triton_hooks_active():
+        return None
+    if _is_stream_capturing(cache.device):
         return None
     if cache.quant_len <= 0 or cache.transform is None or cache.k_a is None or cache.v_a is None:
         return None
@@ -1626,9 +1806,11 @@ def try_build_fast_decode_plan(
     g_pad = max(16, 1 << (g - 1).bit_length())
     dev_idx = cache._dev_idx
     pool = cache._scratch_pool
-    part_o, part_lse = pool.get_buffers(bh, splits, g, d)
-    raw_po = pool._part_o
-    raw_plse = pool._part_lse
+    stream_id = _current_stream_id(cache.device)
+    ws = pool.get_workspace(stream_id=stream_id, workspace=workspace)
+    part_o, part_lse = ws.get_buffers(bh, splits, g, d)
+    raw_po = ws._part_o
+    raw_plse = ws._part_lse
 
     tf = cache.transform
     assets = cache.assets
@@ -1779,7 +1961,7 @@ def try_build_fast_decode_plan(
     if c2 is None:
         return None
 
-    plan_key = (_DIRECT_CACHE_GEN, cache._buf_version, g, splits, l_bucket, has_unquant)
+    plan_key = (_DIRECT_CACHE_GEN, cache._buf_version, stream_id, ws.workspace_id, g, splits, l_bucket, has_unquant)
     s2_strides = (qs0, qs1, pos0, pos1, pos2, plses0, plses1, oms0, oms1, oms2, kus0, kus1, os0, os1)
     return (
         plan_key, raw_po, raw_plse, bh, splits, g, d, dev_idx,

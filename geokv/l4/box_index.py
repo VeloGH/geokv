@@ -30,9 +30,8 @@ import triton
 import triton.language as tl
 
 from ..quantize import canonical_device_key
+from .config import IndexMode
 from .nvme_io import NVMeBlockArchive
-
-IndexMode = Literal["crbox_i8_u4", "crbox_i8", "geobox_i8_u4_g16", "ball_g16_i8"]
 
 
 def fp16_ceil_positive(x: torch.Tensor) -> torch.Tensor:

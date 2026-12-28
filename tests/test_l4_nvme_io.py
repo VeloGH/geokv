@@ -123,7 +123,7 @@ def test_nvme_block_archive_multi_extent_and_cold_reopen(
 @pytest.mark.parametrize("codec", ["bm", "bp", "vq", "vq8", "vq_2b"])
 @pytest.mark.parametrize("head_dim", [64, 96, 128, 256])
 def test_wire_pack_unpack_roundtrip_all_codecs(codec: str, head_dim: int) -> None:
-    import torch
+    torch = pytest.importorskip("torch")
     from geokv.l4.wire import WireBlockSpec, pack_geokv_blocks_to_wire, unpack_wire_into_buffers
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

@@ -177,14 +177,18 @@ class SharedGPUAssets:
             cls._cache[key] = cls(device, head_dim, seed)
         return cls._cache[key]
 
-    def runtime_asset_bytes(self, codec: str) -> int:
-        """Exact deduplicated GPU storage bytes for shared R + active codec decode & encode tables."""
+    def runtime_asset_tensors(self, codec: str) -> Dict[str, torch.Tensor]:
+        """Return dict of shared GPU tensors for R + active codec decode & encode tables."""
         tensors: Dict[str, torch.Tensor] = {"r_perm_bf16": self.r_perm_bf16}
         for k, v in self.get_decode_tables(codec).items():
             tensors[f"dec_{k}"] = v
         for k, v in self._encode_tables.get(codec, {}).items():
             tensors[f"enc_{k}"] = v
-        return sum(measure_torch_tensor_bytes(tensors).values())
+        return tensors
+
+    def runtime_asset_bytes(self, codec: str) -> int:
+        """Exact deduplicated GPU storage bytes for shared R + active codec decode & encode tables."""
+        return sum(measure_torch_tensor_bytes(self.runtime_asset_tensors(codec)).values())
 
 
 @dataclass
@@ -203,17 +207,20 @@ class LayerTransformTorch:
     m_v_out_perm: Optional[torch.Tensor] = None
     a_k_inv: Optional[torch.Tensor] = None
 
-    def allocated_bytes(self) -> int:
-        tensors = {
-            "mu_k": self.mu_k,
-            "mu_v": self.mu_v,
-            "s_k": self.s_k,
-            "s_v": self.s_v,
-            "m_k_q_perm": self.m_k_q_perm,
-            "m_v_out_perm": self.m_v_out_perm,
-            "a_k_inv": self.a_k_inv,
+    def tensors(self, prefix: str = "") -> Dict[str, Optional[torch.Tensor]]:
+        p = f"{prefix}_" if prefix else ""
+        return {
+            f"{p}mu_k": self.mu_k,
+            f"{p}mu_v": self.mu_v,
+            f"{p}s_k": self.s_k,
+            f"{p}s_v": self.s_v,
+            f"{p}m_k_q_perm": self.m_k_q_perm,
+            f"{p}m_v_out_perm": self.m_v_out_perm,
+            f"{p}a_k_inv": self.a_k_inv,
         }
-        return sum(measure_torch_tensor_bytes(tensors).values())
+
+    def allocated_bytes(self) -> int:
+        return sum(measure_torch_tensor_bytes(self.tensors()).values())
 
 
 def _sym_eigh_pow_torch(mat: torch.Tensor, power: float, clip: float, eps: float = 1e-8) -> Tuple[torch.Tensor, torch.Tensor]:

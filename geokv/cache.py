@@ -6,7 +6,7 @@ zero-omission byte accounting.
 from __future__ import annotations
 
 import math
-from typing import Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 
@@ -15,7 +15,10 @@ from .config import GeoKVConfig
 from .kernels import decode_fused as _df
 from .kernels.decode_fused import (
     DeviceScratchPool,
+    ScratchWorkspace,
     _choose_num_splits_cached,
+    _current_stream_id,
+    _is_stream_capturing,
     geokv_fused_decode_e2e,
     run_fast_decode_plan,
     try_build_fast_decode_plan,
@@ -151,6 +154,7 @@ class GeoKVLayerCache:
         self._scratch_pool: DeviceScratchPool = DeviceScratchPool.get(device)
         self._buf_version: int = 0
         self._fast_plan: Optional[Tuple] = None
+        self.last_scratch_ptrs: Optional[Tuple[int, int]] = None
 
         if max_quant_capacity > 0:
             self._ensure_quant_capacity(max_quant_capacity)
@@ -550,6 +554,7 @@ class GeoKVLayerCache:
         attention_mask: Optional[torch.Tensor] = None,
         pad_lens: Optional[torch.Tensor] = None,
         valid_lens: Optional[torch.Tensor] = None,
+        workspace: Optional[ScratchWorkspace] = None,
     ) -> torch.Tensor:
         """Full end-to-end 2-kernel fused decode attention (1 kernel when quant_len == 0)."""
         has_seq1 = q.ndim == 4
@@ -569,10 +574,15 @@ class GeoKVLayerCache:
         if attention_mask is not None and pad_lens is None and valid_lens is None:
             pad_lens, valid_lens = parse_attention_mask_bounds(attention_mask, self.total_len)
 
+        is_capturing = _is_stream_capturing(self.device)
+        stream_id = _current_stream_id(self.device)
+
         # Ultra-low-overhead unmasked decode fast path (~20us Python vs ~90us full dispatch)
+        # Never reuse eager stream plans during CUDA Graph capture (capture uses graph-private buffers).
         qlen = self.quant_len
         if (
             qlen > 0
+            and not is_capturing
             and pad_lens is None
             and valid_lens is None
             and q_3d.dtype is torch.bfloat16
@@ -594,23 +604,38 @@ class GeoKVLayerCache:
             l_bucket = 0 if qlen < 4096 else (1 if qlen < 24576 else 2)
             l_u = self.sink_len + self.local_len
             has_unquant = l_u > 0 and self.unquant_k is not None and self.unquant_v is not None
-            plan = self._fast_plan
-            plan_key = (_df._DIRECT_CACHE_GEN, self._buf_version, g, splits, l_bucket, has_unquant)
             pool = self._scratch_pool
+            ws = pool.get_workspace(stream_id=stream_id, workspace=workspace)
+            plan = self._fast_plan
+            plan_key = (
+                _df._DIRECT_CACHE_GEN,
+                self._buf_version,
+                stream_id,
+                ws.workspace_id,
+                g,
+                splits,
+                l_bucket,
+                has_unquant,
+            )
             if (
                 plan is not None
                 and plan[0] == plan_key
-                and plan[1] is pool._part_o
-                and plan[2] is pool._part_lse
+                and plan[1] is ws._part_o
+                and plan[2] is ws._part_lse
             ):
+                ws._wait_if_cross_stream()
                 out_fast = run_fast_decode_plan(
                     plan, q_3d, qlen, self.sink_len, l_u, scale, self.device
                 )
                 if out_fast is not None:
+                    ws.record_usage()
+                    if ws._part_o is not None and ws._part_lse is not None:
+                        self.last_scratch_ptrs = (int(ws._part_o.data_ptr()), int(ws._part_lse.data_ptr()))
                     out = out_fast.view(b, h_q, d)
                     return out.unsqueeze(2) if has_seq1 else out
 
         q_g = q_3d.to(torch.bfloat16).view(b, self.num_kv_heads, g, d)
+        ptrs_out: List[Tuple[int, int]] = []
 
         out_g = geokv_fused_decode_e2e(
             q_g=q_g,
@@ -633,10 +658,20 @@ class GeoKVLayerCache:
             pad_lens=pad_lens,
             valid_lens=valid_lens,
             sink_offsets=self._sink_offsets,
+            workspace=workspace,
+            scratch_ptrs_out=ptrs_out,
         )
+        if ptrs_out:
+            self.last_scratch_ptrs = ptrs_out[-1]
 
-        # Populate per-layer fast-path plan once kernels are compiled & cached
-        if qlen > 0 and pad_lens is None and valid_lens is None and q_3d.dtype is torch.bfloat16:
+        # Populate per-layer fast-path plan once kernels are compiled & cached (eager mode only!)
+        if (
+            qlen > 0
+            and not is_capturing
+            and pad_lens is None
+            and valid_lens is None
+            and q_3d.dtype is torch.bfloat16
+        ):
             if num_splits is None:
                 if qlen <= 512:
                     splits = 1
@@ -649,7 +684,9 @@ class GeoKVLayerCache:
                 splits = int(num_splits)
             l_bucket = 0 if qlen < 4096 else (1 if qlen < 24576 else 2)
             has_unquant = (self.sink_len + self.local_len) > 0 and self.unquant_k is not None and self.unquant_v is not None
-            self._fast_plan = try_build_fast_decode_plan(self, g, splits, l_bucket, has_unquant)
+            self._fast_plan = try_build_fast_decode_plan(
+                self, g, splits, l_bucket, has_unquant, workspace=workspace
+            )
 
         out = out_g.to(q_3d.dtype).view(b, h_q, d)
         return out.unsqueeze(2) if has_seq1 else out
@@ -773,24 +810,52 @@ class GeoKVLayerCache:
                     v_out[bi, :, s0 : s0 + self.sink_len, :] = self.unquant_v[bi, :, : self.sink_len, :]
         return k_out, v_out
 
+    def layer_storage_tensors(self, prefix: str = "") -> Dict[str, Optional[torch.Tensor]]:
+        """Return every tensor owned by this layer (including `_sink_offsets` and `_pad_lens`)."""
+        p = f"{prefix}_" if prefix else ""
+        t_map: Dict[str, Optional[torch.Tensor]] = {
+            f"{p}k_a": self.k_a,
+            f"{p}k_b": self.k_b,
+            f"{p}k_scale": self.k_scale,
+            f"{p}v_a": self.v_a,
+            f"{p}v_b": self.v_b,
+            f"{p}v_scale": self.v_scale,
+            f"{p}unquant_k": self.unquant_k,
+            f"{p}unquant_v": self.unquant_v,
+            f"{p}sink_offsets": self._sink_offsets,
+            f"{p}pad_lens": self._pad_lens,
+        }
+        if self.transform is not None:
+            t_map.update(self.transform.tensors(prefix=f"{p}tf"))
+        return t_map
+
     def measure_allocated_memory(
         self,
         include_shared_assets: bool = True,
         include_scratch: bool = True,
     ) -> MemoryBreakdown:
-        """Measure 100% honest actual allocated PyTorch GPU storage bytes for this layer."""
-        tb = measure_torch_tensor_bytes(
-            {
-                "k_a": self.k_a,
-                "k_b": self.k_b,
-                "k_scale": self.k_scale,
-                "v_a": self.v_a,
-                "v_b": self.v_b,
-                "v_scale": self.v_scale,
-                "unquant_k": self.unquant_k,
-                "unquant_v": self.unquant_v,
-            }
-        )
+        """Measure 100% honest deduplicated PyTorch storage bytes for this layer.
+
+        Includes `_sink_offsets` and `_pad_lens`, deduplicates shared allocations across
+        all counted tensors (layer storage, transform, shared assets, and all simultaneously
+        live scratch workspaces), and separates estimated scalar metadata, measured tensor
+        storage, and peak device allocation.
+        """
+        t_map = self.layer_storage_tensors()
+        asset_keys: List[str] = []
+        scratch_keys: List[str] = []
+        if include_shared_assets:
+            for k_a, v_a in self.assets.runtime_asset_tensors(self.config.codec).items():
+                key = f"shared_asset_{k_a}"
+                t_map[key] = v_a
+                asset_keys.append(key)
+        if include_shared_assets and include_scratch:
+            for k_s, v_s in DeviceScratchPool.get(self.device).live_tensors().items():
+                key = f"shared_scratch_{k_s}"
+                t_map[key] = v_s
+                scratch_keys.append(key)
+
+        tb = measure_torch_tensor_bytes(t_map)
         k_payload = tb["k_a"] + tb["k_b"]
         v_payload = tb["v_a"] + tb["v_b"]
         k_scale_b = tb["k_scale"]
@@ -804,11 +869,17 @@ class GeoKVLayerCache:
             sink_b = 0
             local_b = 0
 
-        precond_b = self.transform.allocated_bytes() if self.transform is not None else 0
-        shared_b = self.assets.runtime_asset_bytes(self.config.codec) if include_shared_assets else 0
-        if include_shared_assets and include_scratch:
-            shared_b += DeviceScratchPool.get(self.device).allocated_bytes()
-        meta_b = 64
+        precond_b = sum(val for key, val in tb.items() if key.startswith("tf_"))
+        shared_b = sum(tb[k] for k in asset_keys) + sum(tb[k] for k in scratch_keys)
+        tensor_meta_b = tb["sink_offsets"] + tb["pad_lens"]
+        est_meta_b = 64
+        meta_b = tensor_meta_b + est_meta_b
+        measured_tensor_b = sum(tb.values())
+        peak_dev_b = (
+            int(torch.cuda.max_memory_allocated(self.device))
+            if self.device.type == "cuda"
+            else None
+        )
         bf16_b = 2 * self.batch_size * self.num_kv_heads * self.total_len * self.head_dim * 2
         return MemoryBreakdown(
             batch_size=self.batch_size,
@@ -826,4 +897,7 @@ class GeoKVLayerCache:
             shared_asset_bytes=shared_b,
             metadata_bytes=meta_b,
             bf16_total_bytes=bf16_b,
+            estimated_metadata_bytes=est_meta_b,
+            measured_tensor_bytes=measured_tensor_b,
+            peak_device_allocated_bytes=peak_dev_b,
         )

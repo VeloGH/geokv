@@ -7,7 +7,10 @@ import pathlib
 
 import numpy as np
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
+if not torch.cuda.is_available():
+    pytest.skip("CUDA required", allow_module_level=True)
 
 from geokv.cache import GeoKVLayerCache
 from geokv.config import GeoKVConfig
@@ -20,8 +23,6 @@ from geokv.l4.box_index import (
 )
 from geokv.l4.nvme_io import NVMeBlockArchive
 from geokv.l4.paged_stage1 import geokv_paged_fused_decode_e2e
-
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 
 @pytest.mark.parametrize("mode", ["crbox_i8_u4", "crbox_i8", "geobox_i8_u4_g16", "ball_g16_i8"])

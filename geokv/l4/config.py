@@ -6,8 +6,8 @@ from dataclasses import dataclass, field
 from typing import Literal, Optional
 
 from ..config import GeoKVConfig
-from .box_index import IndexMode
 
+IndexMode = Literal["crbox_i8_u4", "crbox_i8", "geobox_i8_u4_g16", "ball_g16_i8"]
 IndexResidency = Literal["auto", "gpu", "nvme_stream"]
 
 

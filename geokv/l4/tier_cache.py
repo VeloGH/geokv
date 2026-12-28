@@ -30,7 +30,13 @@ import torch
 
 from ..accounting import measure_torch_tensor_bytes
 from ..cache import GeoKVLayerCache, parse_attention_mask_bounds
-from ..kernels.decode_fused import DeviceScratchPool, _choose_num_splits_cached
+from ..kernels.decode_fused import (
+    DeviceScratchPool,
+    ScratchWorkspace,
+    _choose_num_splits_cached,
+    _current_stream_id,
+    _is_stream_capturing,
+)
 from ..quantize import (
     LayerTransformTorch,
     SharedGPUAssets,
@@ -249,6 +255,7 @@ class GeoKVL4LayerCache:
         # Fast-plan & adaptive refresh state
         self._buf_version: int = 0
         self._fast_plan: Optional[Tuple[Any, ...]] = None
+        self.last_scratch_ptrs: Optional[Tuple[int, int]] = None
         self._needs_refresh: bool = True
         self._steps_since_refresh: int = 0
         self._post_turn_probes: int = 0
@@ -1987,15 +1994,23 @@ class GeoKVL4LayerCache:
         attention_mask: Optional[torch.Tensor] = None,
         pad_lens: Optional[torch.Tensor] = None,
         valid_lens: Optional[torch.Tensor] = None,
+        workspace: Optional[ScratchWorkspace] = None,
     ) -> torch.Tensor:
         """Tier-1: 100% pure GeoKV v1. Tier-2: CR-Box scan + Direct-I/O NVMe + Paged Stage-1 + Stage-2."""
         self.telemetry.decode_calls += 1
         if self.tier == 1:
             self.telemetry.tier1_decode_calls += 1
             assert self._v1 is not None
-            return self._v1.decode_attention(
-                q, sm_scale=sm_scale, attention_mask=attention_mask, pad_lens=pad_lens, valid_lens=valid_lens
+            out_v1 = self._v1.decode_attention(
+                q,
+                sm_scale=sm_scale,
+                attention_mask=attention_mask,
+                pad_lens=pad_lens,
+                valid_lens=valid_lens,
+                workspace=workspace,
             )
+            self.last_scratch_ptrs = self._v1.last_scratch_ptrs
+            return out_v1
 
         self.telemetry.tier2_decode_calls += 1
         has_seq1 = q.ndim == 4
@@ -2027,10 +2042,14 @@ class GeoKVL4LayerCache:
         logical_qlen = max(0, self.total_len - self.sink_len - self.local_len)
         l_u = self.sink_len + self.local_len
         has_unquant = l_u > 0 and self.unquant_k is not None and self.unquant_v is not None
+        is_capturing = _is_stream_capturing(self.device)
+        stream_id = _current_stream_id(self.device)
 
         # Ultra-low-overhead direct fast-plan path for steady-state unmasked CUDA decode!
+        # Never reuse eager stream plans during CUDA Graph capture (capture uses graph-private buffers).
         if (
-            pad_lens is None
+            not is_capturing
+            and pad_lens is None
             and valid_lens is None
             and max_active_toks > 0
             and self.transform is not None
@@ -2045,19 +2064,33 @@ class GeoKVL4LayerCache:
                 else _choose_num_splits_cached(self.bh, max(1, min(64, max_active_toks // 512)), max_active_toks >= 16384, self._sm_count)
             )
             l_bucket = 0 if max_active_toks < 2048 else (1 if max_active_toks < 8192 else 2)
-            want_key = (_ps1._PAGED_CACHE_GEN, self._buf_version, g, splits, l_bucket, has_unquant)
-            plan = self._fast_plan
             pool = self._scratch_pool
+            ws = pool.get_workspace(stream_id=stream_id, workspace=workspace)
+            want_key = (
+                _ps1._PAGED_CACHE_GEN,
+                self._buf_version,
+                stream_id,
+                ws.workspace_id,
+                g,
+                splits,
+                l_bucket,
+                has_unquant,
+            )
+            plan = self._fast_plan
             if plan is not None:
                 if (
                     plan[0] == want_key
-                    and plan[1] is pool._part_o
-                    and plan[2] is pool._part_lse
+                    and plan[1] is ws._part_o
+                    and plan[2] is ws._part_lse
                 ):
+                    ws._wait_if_cross_stream()
                     out_fast = run_paged_fast_decode_plan(
                         plan, q_bf16, max_active_toks, logical_qlen, self.sink_len, l_u, scale, self.device
                     )
                     if out_fast is not None:
+                        ws.record_usage()
+                        if ws._part_o is not None and ws._part_lse is not None:
+                            self.last_scratch_ptrs = (int(ws._part_o.data_ptr()), int(ws._part_lse.data_ptr()))
                         out = out_fast.to(q_3d.dtype).view(b, h_q, d)
                         return out.unsqueeze(2) if has_seq1 else out
                 # Release stale plan immediately so old DeviceScratchPool tensors are never pinned!
@@ -2066,6 +2099,7 @@ class GeoKVL4LayerCache:
         pool_toks = self.pool_blocks * bs
         d4, d8 = d // 4, d // 8
         va_cols = d8 if self.config.codec == "vq8" else d4
+        ptrs_out: List[Tuple[int, int]] = []
 
         out_g = geokv_paged_fused_decode_e2e(
             q_g=q_g,
@@ -2091,11 +2125,16 @@ class GeoKVL4LayerCache:
             pad_lens=pad_lens,
             valid_lens=valid_lens,
             sink_offsets=self._sink_offsets,
+            workspace=workspace,
+            scratch_ptrs_out=ptrs_out,
         )
+        if ptrs_out:
+            self.last_scratch_ptrs = ptrs_out[-1]
 
-        # Build fast plan right after first unmasked execution populates the direct cache!
+        # Build fast plan right after first unmasked execution populates the direct cache (eager only)!
         if (
-            pad_lens is None
+            not is_capturing
+            and pad_lens is None
             and valid_lens is None
             and max_active_toks > 0
             and self.transform is not None
@@ -2107,7 +2146,9 @@ class GeoKVL4LayerCache:
                 else _choose_num_splits_cached(self.bh, max(1, min(64, max_active_toks // 512)), max_active_toks >= 16384, self._sm_count)
             )
             l_bucket = 0 if max_active_toks < 2048 else (1 if max_active_toks < 8192 else 2)
-            self._fast_plan = try_build_paged_fast_decode_plan(self, g, splits, l_bucket, has_unquant)
+            self._fast_plan = try_build_paged_fast_decode_plan(
+                self, g, splits, l_bucket, has_unquant, workspace=workspace
+            )
 
         out = out_g.to(q_3d.dtype).view(b, h_q, d)
         return out.unsqueeze(2) if has_seq1 else out
@@ -2121,13 +2162,15 @@ class GeoKVL4LayerCache:
         if self.tier == 1:
             assert self._v1 is not None
             mb = self._v1.measure_allocated_memory(include_shared_assets=False, include_scratch=False)
+            tensor_meta = mb.metadata_bytes - mb.estimated_metadata_bytes
             return {
                 "tier": 1,
                 "pool_kv_bytes": mb.k_payload_bytes + mb.v_payload_bytes + mb.k_scale_bytes + mb.v_scale_bytes,
                 "unquant_bytes": mb.sink_bytes + mb.local_bytes,
                 "precond_bytes": mb.precond_bytes,
                 "box_gpu_bytes": 0,
-                "total_gpu_bytes": mb.total_bytes - mb.metadata_bytes,
+                "misc_gpu_bytes": tensor_meta,
+                "total_gpu_bytes": mb.total_bytes - mb.estimated_metadata_bytes,
             }
         tb = measure_torch_tensor_bytes(
             {
@@ -2143,6 +2186,7 @@ class GeoKVL4LayerCache:
                 "block_table": self.block_table,
                 "block_glob_starts": self.block_glob_starts,
                 "active_toks": self.active_toks,
+                "sink_offsets": self._sink_offsets,
                 "shifts2": self._shifts2,
                 "shifts4": self._shifts4,
                 "shifts8": self._shifts8,
@@ -2157,7 +2201,7 @@ class GeoKVL4LayerCache:
         pre = self.transform.allocated_bytes() if self.transform is not None else 0
         box_b = (self.box_store.allocated_gpu_bytes() if self.box_store is not None else 0) + tb["hot_box_ring"]
         misc = (
-            tb["block_table"] + tb["block_glob_starts"] + tb["active_toks"]
+            tb["block_table"] + tb["block_glob_starts"] + tb["active_toks"] + tb["sink_offsets"]
             + tb["shifts2"] + tb["shifts4"] + tb["shifts8"] + tb["r_bf16_cache"]
         )
         return {

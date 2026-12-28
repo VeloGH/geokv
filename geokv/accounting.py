@@ -40,6 +40,11 @@ class MemoryBreakdown:
     metadata_bytes: int
     # Reference BF16 baseline (exact K + V in BF16 for same B, L_layers, H_kv, seq_len, D)
     bf16_total_bytes: int
+    # Optional granular separation between estimated scalar metadata, measured tensor storage,
+    # and peak device allocation (populated by runtime GPU/CPU memory meters).
+    estimated_metadata_bytes: int = 0
+    measured_tensor_bytes: int | None = None
+    peak_device_allocated_bytes: int | None = None
 
     @property
     def total_bytes(self) -> int:
@@ -73,7 +78,7 @@ class MemoryBreakdown:
         return float(self.bf16_total_bytes) / float(self.total_bytes)
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "batch_size": self.batch_size,
             "num_layers": self.num_layers,
             "num_kv_heads": self.num_kv_heads,
@@ -88,11 +93,17 @@ class MemoryBreakdown:
             "precond_bytes": self.precond_bytes,
             "shared_asset_bytes": self.shared_asset_bytes,
             "metadata_bytes": self.metadata_bytes,
+            "estimated_metadata_bytes": self.estimated_metadata_bytes,
             "total_bytes": self.total_bytes,
             "bf16_total_bytes": self.bf16_total_bytes,
             "true_bits_per_elem": round(self.true_bits_per_elem, 6),
             "compression_ratio_vs_bf16": round(self.compression_ratio_vs_bf16, 4),
         }
+        if self.measured_tensor_bytes is not None:
+            out["measured_tensor_bytes"] = self.measured_tensor_bytes
+        if self.peak_device_allocated_bytes is not None:
+            out["peak_device_allocated_bytes"] = self.peak_device_allocated_bytes
+        return out
 
 
 def precond_bytes_per_head(mode: PrecondMode, head_dim: int, center_k: bool, center_v: bool) -> int:
@@ -209,6 +220,7 @@ def compute_analytical_memory(
         shared_asset_bytes=shared_asset_bytes,
         metadata_bytes=metadata_bytes,
         bf16_total_bytes=bf16_total_bytes,
+        estimated_metadata_bytes=metadata_bytes,
     )
 
 

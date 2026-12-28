@@ -17,7 +17,7 @@ edits to GeoKV v1 (`geokv/kernels/decode_fused.py`):
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import triton
@@ -25,13 +25,16 @@ import triton.language as tl
 
 from ..kernels.decode_fused import (
     DeviceScratchPool,
+    ScratchWorkspace,
     _DIRECT_STAGE2_CACHE,
     _EMPTY_DICT,
     _cache_compiled_entry,
+    _current_stream_id,
     _dec_lm2_selp,
     _dec_lm3_shift,
     _geokv_stage2_fused_epilogue_kernel,
     _get_raw_stream,
+    _is_stream_capturing,
     _load_q_rot_4lanes,
     _stride_tag,
     _triton_hooks_active,
@@ -875,6 +878,8 @@ def geokv_paged_fused_decode_e2e(
     sink_offsets: Optional[torch.Tensor] = None,
     block_glob_starts: Optional[torch.Tensor] = None,  # [BH, MAX_ACTIVE_BLKS] int32 (required if masked)
     v_b: Optional[torch.Tensor] = None,                # [BH, POOL_TOKS, D8] u8 (vq8 only)
+    workspace: Optional[ScratchWorkspace] = None,      # optional explicit isolated scratch workspace
+    scratch_ptrs_out: Optional[List[Tuple[int, int]]] = None,
 ) -> torch.Tensor:
     """2-kernel Paged Stage-1 + GeoKV Stage-2 fused epilogue -> [B, H_kv, G, D] bf16."""
     global _PAGED_DIRECT_SUPPORTED
@@ -954,7 +959,9 @@ def geokv_paged_fused_decode_e2e(
 
     splits = choose_num_splits(b, h_kv, max_active_toks, device) if num_splits is None else int(num_splits)
     pool = DeviceScratchPool.get(device)
-    part_o, part_lse = pool.get_buffers(bh, splits, g, d)
+    part_o, part_lse = pool.get_buffers(bh, splits, g, d, workspace=workspace)
+    if scratch_ptrs_out is not None:
+        scratch_ptrs_out.append((int(part_o.data_ptr()), int(part_lse.data_ptr())))
 
     is_matrix = transform.mode in ("geom_kv", "geom_qkv")
     if is_matrix:
@@ -1242,6 +1249,9 @@ def geokv_paged_fused_decode_e2e(
             if entry is not None:
                 _DIRECT_STAGE2_CACHE[s2_key] = entry
 
+    if workspace is not None:
+        workspace.record_usage()
+
     return out.view(b, h_kv, g, d)
 
 
@@ -1255,9 +1265,16 @@ def try_build_paged_fast_decode_plan(
     splits: int,
     l_bucket: int,
     has_unquant: bool,
+    workspace: Optional[ScratchWorkspace] = None,
 ) -> Optional[Tuple[Any, ...]]:
-    """Build a zero-churn per-layer launch plan for Tier-2 unmasked decode (~20us Python overhead)."""
+    """Build a zero-churn per-layer launch plan for Tier-2 unmasked decode (~20us Python overhead).
+
+    Plans are bound to `(stream_id, workspace_id)` and are NEVER built during CUDA Graph
+    capture (capture uses graph-private pool buffers via direct dispatch).
+    """
     if not _PAGED_DIRECT_SUPPORTED or _triton_hooks_active():
+        return None
+    if _is_stream_capturing(lc.device):
         return None
     if lc.transform is None or lc.pool_ka is None or lc.pool_va is None:
         return None
@@ -1276,9 +1293,11 @@ def try_build_paged_fast_decode_plan(
     g_pad = max(16, 1 << (g - 1).bit_length())
     dev_idx = lc._dev_idx
     pool = DeviceScratchPool.get(lc.device)
-    part_o, part_lse = pool.get_buffers(bh, splits, g, d)
-    raw_po = pool._part_o
-    raw_plse = pool._part_lse
+    stream_id = _current_stream_id(lc.device)
+    ws = pool.get_workspace(stream_id=stream_id, workspace=workspace)
+    part_o, part_lse = ws.get_buffers(bh, splits, g, d)
+    raw_po = ws._part_o
+    raw_plse = ws._part_lse
 
     tf = lc.transform
     assets = lc.assets
@@ -1441,7 +1460,7 @@ def try_build_paged_fast_decode_plan(
     if c2 is None:
         return None
 
-    plan_key = (_PAGED_CACHE_GEN, lc._buf_version, g, splits, l_bucket, has_unquant)
+    plan_key = (_PAGED_CACHE_GEN, lc._buf_version, stream_id, ws.workspace_id, g, splits, l_bucket, has_unquant)
     s2_strides = (qs0, qs1, pos0, pos1, pos2, plses0, plses1, oms0, oms1, oms2, kus0, kus1, os0, os1)
     return (
         plan_key, raw_po, raw_plse, bh, splits, g, d, dev_idx,

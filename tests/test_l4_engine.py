@@ -14,7 +14,13 @@ import os
 import pathlib
 
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
+if not torch.cuda.is_available():
+    pytest.skip("CUDA required", allow_module_level=True)
+pytest.importorskip("transformers")
+pytest.importorskip("safetensors")
+pytest.importorskip("psutil")
 
 from geokv.cache import GeoKVLayerCache
 from geokv.config import GeoKVConfig
@@ -26,7 +32,25 @@ from geokv.l4 import (
     prefill_layerwise_l4,
 )
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
+def _load_local_qwen15b():
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    import transformers
+
+    model_id = "Qwen/Qwen2.5-1.5B-Instruct"
+    try:
+        tok = transformers.AutoTokenizer.from_pretrained(model_id, local_files_only=True)
+        try:
+            model = transformers.AutoModelForCausalLM.from_pretrained(
+                model_id, dtype=torch.bfloat16, device_map="cuda", local_files_only=True, use_kernels=False
+            ).eval()
+        except TypeError:
+            model = transformers.AutoModelForCausalLM.from_pretrained(
+                model_id, dtype=torch.bfloat16, device_map="cuda", local_files_only=True
+            ).eval()
+    except OSError as exc:
+        pytest.skip(f"{model_id} not cached locally: {exc}")
+    return model, tok
 
 
 def test_tier1_zero_regression_identical_to_v1_and_zero_nvme(tmp_path: pathlib.Path) -> None:
@@ -137,19 +161,8 @@ def test_real_llm_layerwise_prefill_parity_and_cold_session_resume(tmp_path: pat
       1. `prefill_layerwise_l4` logits match stock HuggingFace BF16 forward (identical argmax!).
       2. `save_session()` -> `load_session()` cold resume answers a planted passkey question
          end-to-end via `model.generate()` without re-prefill!"""
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    import transformers
-
     model_id = "Qwen/Qwen2.5-1.5B-Instruct"
-    tok = transformers.AutoTokenizer.from_pretrained(model_id, local_files_only=True)
-    try:
-        model = transformers.AutoModelForCausalLM.from_pretrained(
-            model_id, dtype=torch.bfloat16, device_map="cuda", local_files_only=True, use_kernels=False
-        ).eval()
-    except TypeError:
-        model = transformers.AutoModelForCausalLM.from_pretrained(
-            model_id, dtype=torch.bfloat16, device_map="cuda", local_files_only=True
-        ).eval()
+    model, tok = _load_local_qwen15b()
 
     # Build a ~1,536-token prompt with an early passkey needle at token ~120 (guaranteed to spill into NVMe!)
     filler = "The quick brown fox jumps over the lazy dog while archives catalog astronomical observations. " * 25
@@ -870,38 +883,64 @@ def test_tier2_fast_plan_respects_triton_hooks_and_scratch_pool_reset(tmp_path: 
 
 
 def test_real_llm_layerwise_prefill_with_left_padded_attention_mask(tmp_path: pathlib.Path) -> None:
-    """Regression test (P1-10d): `prefill_layerwise_l4(..., attention_mask=...)` supports left-padded
-    mixed-tier `B=2` batches on real `Qwen/Qwen2.5-1.5B-Instruct` matching exact BF16 forward!"""
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    import transformers
+    """Regression test (P1-10d & P1 #4): `prefill_layerwise_l4(..., attention_mask=...)` supports
+    left-padded mixed-tier `B=2` batches on real `Qwen/Qwen2.5-1.5B-Instruct`.
 
-    model_id = "Qwen/Qwen2.5-1.5B-Instruct"
-    tok = transformers.AutoTokenizer.from_pretrained(model_id, local_files_only=True)
+    Verifies:
+      1. Exact parity (`max_abs < 1e-3`) when `position_ids` and SDPA backend (`EFFICIENT_ATTENTION`)
+         match unchunked (`q_chunk_size=4096`) forward — proving zero mask/RoPE/attention divergence.
+      2. Chunked `q_chunk_size=256` matches stock HF BF16 forward with matched `position_ids` on
+         exact top-1 argmax, high cosine similarity (`> 0.9995`), low mean abs diff (`< 0.08`),
+         and bounded BF16 GEMM-tiling drift (`max_abs < 0.5`; stock BF16 cuBLAS/SDPA tiling across
+         28 layers produces ~2-3 BF16 ULPs = 0.25-0.375 at logit magnitude ~21).
+    """
+    import torch.nn.functional as F
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    model, tok = _load_local_qwen15b()
     tok.padding_side = "left"
     if tok.pad_token_id is None:
         tok.pad_token_id = tok.eos_token_id
-    try:
-        model = transformers.AutoModelForCausalLM.from_pretrained(
-            model_id, dtype=torch.bfloat16, device_map="cuda", local_files_only=True, use_kernels=False
-        ).eval()
-    except TypeError:
-        model = transformers.AutoModelForCausalLM.from_pretrained(
-            model_id, dtype=torch.bfloat16, device_map="cuda", local_files_only=True
-        ).eval()
 
     p0 = "What is the capital of France?"
     p1 = ("Archival notes on planetary geology and deep space interferometry. " * 90) + "\nSummary:"
     enc = tok([p0, p1], return_tensors="pt", padding=True)
 
+    # Explicit left-padded RoPE position_ids matching `prefill_layerwise_l4`
+    pos_ids = (enc.attention_mask.long().cumsum(dim=-1) - 1).clamp(min=0)
+
     with torch.no_grad():
+        with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+            ref_eff = model(
+                input_ids=enc.input_ids.to("cuda"),
+                attention_mask=enc.attention_mask.to("cuda"),
+                position_ids=pos_ids.to("cuda"),
+                use_cache=False,
+                logits_to_keep=1,
+            ).logits[:, -1:, :].float()
         ref_out = model(
             input_ids=enc.input_ids.to("cuda"),
             attention_mask=enc.attention_mask.to("cuda"),
+            position_ids=pos_ids.to("cuda"),
             use_cache=False,
             logits_to_keep=1,
         )
         ref_last = ref_out.logits[:, -1:, :].float()
         del ref_out
+
+    l4cfg_full = GeoKVL4Config(
+        geokv=GeoKVConfig(codec="bm"),
+        hot_quant_tokens=256,
+        cold_pool_tokens=128,
+        storage_dir=str(tmp_path / "lw_pad_full"),
+    )
+    with GeoKVL4HFCache(l4cfg_full, num_layers=model.config.num_hidden_layers) as cache_full:
+        lw_full, _ = prefill_layerwise_l4(
+            model, enc.input_ids, cache_full, attention_mask=enc.attention_mask, q_chunk_size=4096
+        )
+        for bi in range(2):
+            exact_diff = float((lw_full[bi].float() - ref_eff[bi]).abs().max().item())
+            assert exact_diff < 1e-3, f"Batch {bi} unchunked matched-backend diff={exact_diff:.6f}"
 
     l4cfg = GeoKVL4Config(
         geokv=GeoKVConfig(codec="bm"),
@@ -918,9 +957,15 @@ def test_real_llm_layerwise_prefill_with_left_padded_attention_mask(tmp_path: pa
         assert cache.layer_caches[0].cold_blocks[0] == 0
         assert cache.layer_caches[0].cold_blocks[1] > 20
         for bi in range(2):
-            assert lw_last[bi].argmax(dim=-1).item() == ref_last[bi].argmax(dim=-1).item()
-            diff = float((lw_last[bi].float() - ref_last[bi]).abs().max().item())
-            assert diff < 0.3, f"Batch {bi} layerwise masked prefill logit diff={diff:.4f}"
+            lw_f = lw_last[bi].float()
+            rf_f = ref_last[bi]
+            assert lw_f.argmax(dim=-1).item() == rf_f.argmax(dim=-1).item()
+            cos = float(F.cosine_similarity(lw_f.view(1, -1), rf_f.view(1, -1)).item())
+            mean_abs = float((lw_f - rf_f).abs().mean().item())
+            max_abs = float((lw_f - rf_f).abs().max().item())
+            assert cos > 0.9995, f"Batch {bi} chunked cosine={cos:.6f}"
+            assert mean_abs < 0.08, f"Batch {bi} chunked mean_abs={mean_abs:.4f}"
+            assert max_abs < 0.5, f"Batch {bi} chunked max_abs={max_abs:.4f}"
 
     del model
     torch.cuda.empty_cache()

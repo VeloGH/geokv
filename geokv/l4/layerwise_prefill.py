@@ -28,7 +28,7 @@ import torch
 import torch.nn.functional as F
 
 from ..cache import parse_attention_mask_bounds
-from ..hf_cache import _prefill_sdpa_memory_safe
+from ..hf_cache import _prefill_sdpa_memory_safe, get_layer_sliding_window
 from .hf_cache_l4 import GeoKVL4HFCache
 
 
@@ -58,6 +58,7 @@ def _online_causal_sdpa_cpu_kv(
     scaling: float,
     kv_block: int = 8192,
     key_valid_mask: Optional[torch.Tensor] = None,  # [B, K_end] bool on GPU
+    sliding_window: Optional[int] = None,
 ) -> torch.Tensor:
     """Exact online-softmax tiled causal attention when a single layer's KV lives in CPU RAM
     (e.g., 256K-1M on 12 GB GPU!). Zero precision loss vs full BF16 SDPA!"""
@@ -66,6 +67,8 @@ def _online_causal_sdpa_cpu_kv(
     k_end = k_cpu.shape[2]
     g = h_q // h_kv
     device = q_gpu.device
+    sw_active = sliding_window is not None and sliding_window > 0
+    k_min_needed = max(0, q_start - int(sliding_window) + 1) if sw_active else 0
 
     # Accumulate in FP32 via exact FlashAttention-2 online log-sum-exp recurrence!
     m_i = torch.full((b, h_q, q_len, 1), -float("inf"), device=device, dtype=torch.float32)
@@ -75,7 +78,7 @@ def _online_causal_sdpa_cpu_kv(
     q_f = q_gpu.float() * scaling
     q_pos = torch.arange(q_start, q_start + q_len, device=device).view(1, 1, q_len, 1)
 
-    for ks in range(0, k_end, kv_block):
+    for ks in range(k_min_needed, k_end, kv_block):
         ke = min(ks + kv_block, k_end)
         k_blk = k_cpu[:, :, ks:ke, :].to(device=device, dtype=torch.bfloat16)
         v_blk = v_cpu[:, :, ks:ke, :].to(device=device, dtype=torch.bfloat16)
@@ -91,9 +94,12 @@ def _online_causal_sdpa_cpu_kv(
             scores = torch.matmul(q_f, k_sub.float().transpose(-1, -2))  # [B, H_q, Q, sub]
             k_pos_lo = ks + s0
             k_pos_hi = ks + s1
-            if k_pos_hi > q_start or key_valid_mask is not None:
+            need_win_mask = sw_active and (k_pos_lo <= (q_start + q_len - 1 - int(sliding_window)))  # type: ignore[arg-type]
+            if k_pos_hi > q_start or key_valid_mask is not None or need_win_mask:
                 k_pos = torch.arange(k_pos_lo, k_pos_hi, device=device).view(1, 1, 1, s1 - s0)
                 allow = k_pos <= q_pos
+                if sw_active:
+                    allow = allow & (k_pos > (q_pos - int(sliding_window)))  # type: ignore[arg-type]
                 if key_valid_mask is not None:
                     kv_sub = key_valid_mask[:, k_pos_lo:k_pos_hi].view(b, 1, 1, s1 - s0)
                     allow = (allow & kv_sub) | (k_pos == q_pos)
@@ -117,6 +123,7 @@ def prefill_layerwise_l4(
     input_ids: torch.Tensor,          # [B, T] long
     cache: GeoKVL4HFCache,
     attention_mask: Optional[torch.Tensor] = None,  # [B, T] 0/1 mask (optional, supports left-padded B > 1!)
+    position_ids: Optional[torch.Tensor] = None,    # [B, T] long (optional explicit RoPE positions)
     q_chunk_size: int = 2048,
     max_layer_kv_gpu_mb: float = 1200.0,
     verbose: bool = False,
@@ -153,13 +160,15 @@ def prefill_layerwise_l4(
         am_dev = attention_mask.to(device=device)
         if am_dev.ndim != 2 or am_dev.shape != (b, seq_len):
             raise ValueError(f"prefill_layerwise_l4 expects 2D attention_mask [B, T]={(b, seq_len)}, got {tuple(am_dev.shape)}")
+        pad_lens, _ = parse_attention_mask_bounds(am_dev, seq_len)
         key_valid_full = am_dev != 0
         if not bool(key_valid_full.all().item()):
-            pad_lens, _ = parse_attention_mask_bounds(am_dev, seq_len)
             pos_full = key_valid_full.long().cumsum(dim=-1) - 1
             pos_full.masked_fill_(~key_valid_full, 0)
         else:
             key_valid_full = None
+    if position_ids is not None:
+        pos_full = position_ids.to(device=device, dtype=torch.long)
 
     # 1. Compute input embeddings into CPU RAM (O(1) GPU VRAM!)
     h_cpu = torch.empty((b, seq_len, hidden_size), dtype=dtype, device="cpu")
@@ -188,6 +197,7 @@ def prefill_layerwise_l4(
         layer = base.layers[l_idx]
         attn = layer.self_attn
         scaling = float(getattr(attn, "scaling", 1.0 / math.sqrt(float(d))))
+        sw = get_layer_sliding_window(attn, config=cfg, layer_idx=l_idx)
         q_norm = getattr(attn, "q_norm", None)
         k_norm = getattr(attn, "k_norm", None)
 
@@ -238,12 +248,16 @@ def prefill_layerwise_l4(
                     attn_out = _prefill_sdpa_memory_safe(
                         q_c, k_layer[:, :, :e, :], v_layer[:, :, :e, :],
                         attention_mask=None, scaling=scaling, is_causal=True,
+                        sliding_window=sw,
                     )
                 else:
                     q_pos = torch.arange(s, e, device=device).view(1, 1, cn, 1)
                     k_pos = torch.arange(0, e, device=device).view(1, 1, 1, e)
                     kv_m = key_valid_full[:, :e].view(b, 1, 1, e)
-                    allow = ((k_pos <= q_pos) & kv_m) | (k_pos == q_pos)
+                    win_allow = k_pos <= q_pos
+                    if sw is not None and sw > 0:
+                        win_allow = win_allow & (k_pos > (q_pos - sw))
+                    allow = (win_allow & kv_m) | (k_pos == q_pos)
                     attn_out = _prefill_sdpa_memory_safe(
                         q_c, k_layer[:, :, :e, :], v_layer[:, :, :e, :],
                         attention_mask=allow, scaling=scaling, is_causal=False,
@@ -253,6 +267,7 @@ def prefill_layerwise_l4(
                     q_c, k_layer[:, :, :e, :], v_layer[:, :, :e, :],
                     q_start=s, scaling=scaling,
                     key_valid_mask=None if key_valid_full is None else key_valid_full[:, :e],
+                    sliding_window=sw,
                 )
 
             attn_flat = attn_out.transpose(1, 2).contiguous().view(b, cn, h_q * d)

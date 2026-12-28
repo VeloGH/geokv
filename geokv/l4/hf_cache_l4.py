@@ -38,7 +38,11 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from ..cache import parse_attention_mask_bounds
 from ..config import GeoKVConfig
-from ..hf_cache import _prefill_sdpa_memory_safe
+from ..hf_cache import (
+    _prefill_sdpa_memory_safe,
+    get_layer_sliding_window,
+    resolve_decode_mask_bounds,
+)
 from ..kernels.decode_fused import DeviceScratchPool
 from .box_index import BoxWireSpec, _StreamScanPool, preload_box_stores_to_gpu
 from .config import GeoKVL4Config
@@ -79,16 +83,24 @@ class GeoKVL4HFCache(Cache):
         self._step_pad_lens: Optional[torch.Tensor] = None
         self._step_valid_lens: Optional[torch.Tensor] = None
         self._step_mask_parsed: bool = False
+        self._step_mask_cache: Dict[
+            Tuple[int, int], Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]
+        ] = {}
         # Track per-layer multi-token follow-up prefill on Tier-2 sessions & transient EAGP scores
         self._tier2_followup_kv: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
         self._eagp_scores: Optional[torch.Tensor] = None
         self._eagp_has_signal: bool = False
 
         # Lazily initialized single-FD NVMe archives (ZERO files created in Tier 1!)
+        # Separate immutable source snapshot metadata from writable scratch storage so
+        # `reset()` NEVER reopens any loaded or saved snapshot directory with `w+b`.
         self._temp_dir: Optional[pathlib.Path] = None
         self._storage_dir: Optional[pathlib.Path] = (
             pathlib.Path(self.l4_config.storage_dir) if self.l4_config.storage_dir else None
         )
+        self._source_session_dir: Optional[pathlib.Path] = None
+        self._source_read_only: bool = False
+        self._protected_snapshot_dirs: set[pathlib.Path] = set()
         self._gblk_archive: Optional[NVMeBlockArchive] = None
         self._box_archive: Optional[NVMeBlockArchive] = None
         self._archive_lock = threading.Lock()
@@ -96,6 +108,7 @@ class GeoKVL4HFCache(Cache):
         self._batch_size: Optional[int] = None
         self._num_kv_heads: Optional[int] = None
         self._loaded_read_only: bool = False
+        self._load_io_stats: Optional[Dict[str, Any]] = None
         self._index_demoted: bool = False
         self._closed: bool = False
 
@@ -106,6 +119,12 @@ class GeoKVL4HFCache(Cache):
             if self._gblk_archive is not None and self._box_archive is not None:
                 return self._gblk_archive, self._box_archive
             assert self._head_dim is not None
+            # Defense in depth: never open any loaded/saved snapshot directory with `w+b`!
+            if (
+                self._storage_dir is not None
+                and self._storage_dir.resolve() in self._protected_snapshot_dirs
+            ):
+                self._storage_dir = None
             if self._storage_dir is None:
                 self._temp_dir = pathlib.Path(tempfile.mkdtemp(prefix="geokv_l4_"))
                 self._storage_dir = self._temp_dir
@@ -330,7 +349,9 @@ class GeoKVL4HFCache(Cache):
         """Reset cache back to an empty, freshly initialized state (reusable without `close()`).
 
         Releases all layer caches, closes any open NVMe archives, removes any ephemeral temp
-        directory, and leaves read-only snapshot directories untouched on disk.
+        directory, and ALWAYS diverts subsequent spills to fresh lazy temp scratch storage so
+        loaded or saved snapshot directories are never truncated or overwritten across repeated
+        resets. Read-only source snapshot restrictions are preserved across all resets.
         """
         if self._closed:
             raise RuntimeError("Cannot reset a closed GeoKVL4HFCache.")
@@ -359,23 +380,20 @@ class GeoKVL4HFCache(Cache):
         if self._temp_dir is not None and self._temp_dir.exists():
             shutil.rmtree(self._temp_dir, ignore_errors=True)
             self._temp_dir = None
-        # Never overwrite a read-only loaded snapshot directory if the cache is later reused
-        if self._loaded_read_only:
-            self._storage_dir = None
-        else:
-            self._storage_dir = (
-                pathlib.Path(self.l4_config.storage_dir) if self.l4_config.storage_dir else None
-            )
+        # Always allocate fresh temp scratch lazily on next spill; never restore a snapshot dir
+        # or `l4_config.storage_dir` into writable `_storage_dir` on reset!
+        self._storage_dir = None
         self._seen_tokens = 0
         self.decode_kernel_calls = 0
         self.prefill_calls = 0
         self._step_pad_lens = None
         self._step_valid_lens = None
         self._step_mask_parsed = False
+        self._step_mask_cache.clear()
         self._head_dim = None
         self._batch_size = None
         self._num_kv_heads = None
-        self._loaded_read_only = False
+        self._load_io_stats = None
         self._index_demoted = False
 
     def crop(self, max_length: int) -> None:
@@ -426,6 +444,15 @@ class GeoKVL4HFCache(Cache):
         """
         t0 = time.perf_counter()
         dst = pathlib.Path(session_dir)
+        dst_resolved = dst.resolve()
+        if (
+            self._source_read_only
+            and self._source_session_dir is not None
+            and dst_resolved == self._source_session_dir
+        ):
+            raise PermissionError(
+                f"Session {dst} was opened read_only=True; save to a different directory to preserve snapshot."
+            )
         dst.mkdir(parents=True, exist_ok=True)
         if not self.layer_caches:
             raise RuntimeError("Cannot save an empty GeoKVL4HFCache")
@@ -441,11 +468,7 @@ class GeoKVL4HFCache(Cache):
         box_arc.flush()
 
         assert self._storage_dir is not None
-        same_dir = self._storage_dir.resolve() == dst.resolve()
-        if same_dir and self._loaded_read_only:
-            raise PermissionError(
-                f"Session {dst} was opened read_only=True; save to a different directory to preserve snapshot."
-            )
+        same_dir = self._storage_dir.resolve() == dst_resolved
 
         if same_dir:
             if gblk_arc.has_overlay or box_arc.has_overlay:
@@ -497,8 +520,14 @@ class GeoKVL4HFCache(Cache):
                     if lc.box_store is not None:
                         lc.box_store.nvme_archive = self._box_archive
         else:
-            gblk_state = gblk_arc.save_consolidated_to(dst / "blocks.gblk")
-            box_state = box_arc.save_consolidated_to(dst / "index.box")
+            tmp_gblk = dst / "blocks.gblk.tmp"
+            tmp_box = dst / "index.box.tmp"
+            gblk_state = gblk_arc.save_consolidated_to(tmp_gblk)
+            box_state = box_arc.save_consolidated_to(tmp_box)
+            os.replace(tmp_gblk, dst / "blocks.gblk")
+            os.replace(tmp_box, dst / "index.box")
+
+        self._protected_snapshot_dirs.add(dst_resolved)
 
         all_tensors: Dict[str, torch.Tensor] = {}
         layer_metas: List[Dict[str, Any]] = []
@@ -575,7 +604,9 @@ class GeoKVL4HFCache(Cache):
             l4_d["direct_io"] = direct_io
         if io_workers is not None:
             l4_d["io_workers"] = io_workers
-        l4_d["storage_dir"] = str(src)
+        # Keep `l4_config.storage_dir` strictly separate from the loaded source snapshot path
+        # so subsequent `reset()` calls lazily allocate fresh temp scratch storage.
+        l4_d["storage_dir"] = None
         l4_cfg = GeoKVL4Config(geokv=geokv_cfg, **l4_d)
 
         dev = torch.device(device)
@@ -583,8 +614,12 @@ class GeoKVL4HFCache(Cache):
         cache._batch_size = int(manifest["batch_size"])
         cache._num_kv_heads = int(manifest["num_kv_heads"])
         cache._head_dim = int(manifest["head_dim"])
-        cache._storage_dir = src
+        src_resolved = src.resolve()
+        cache._source_session_dir = src_resolved
+        cache._source_read_only = bool(read_only)
         cache._loaded_read_only = bool(read_only)
+        cache._protected_snapshot_dirs.add(src_resolved)
+        cache._storage_dir = src
 
         # Always open loaded snapshot archives with Copy-on-Write (`cow_overlay=True`):
         #   - Base files stay strictly read-only on disk (zero PermissionError on follow-up spills,
@@ -651,6 +686,26 @@ class GeoKVL4HFCache(Cache):
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
         load_ms = (time.perf_counter() - t0) * 1000.0
+        # Capture session-open I/O separately from query-time decode I/O and reset archive
+        # read counters so subsequent per-query telemetry measures strictly query reads.
+        open_gblk_io = cache._gblk_archive.stats.to_dict()
+        open_box_io = cache._box_archive.stats.to_dict()
+        cache._load_io_stats = {
+            "gblk_logical_bytes_read": int(cache._gblk_archive.stats.logical_bytes_read),
+            "gblk_physical_bytes_read": int(cache._gblk_archive.stats.physical_bytes_read),
+            "box_logical_bytes_read": int(cache._box_archive.stats.logical_bytes_read),
+            "box_physical_bytes_read": int(cache._box_archive.stats.physical_bytes_read),
+            "total_logical_bytes_read": int(
+                cache._gblk_archive.stats.logical_bytes_read + cache._box_archive.stats.logical_bytes_read
+            ),
+            "total_physical_bytes_read": int(
+                cache._gblk_archive.stats.physical_bytes_read + cache._box_archive.stats.physical_bytes_read
+            ),
+            "gblk_archive_io": open_gblk_io,
+            "box_archive_io": open_box_io,
+        }
+        cache._gblk_archive.reset_read_counters()
+        cache._box_archive.reset_read_counters()
         return cache, {
             "session_dir": str(src),
             "load_time_ms": round(load_ms, 3),
@@ -659,6 +714,7 @@ class GeoKVL4HFCache(Cache):
             "index_residency_effective": "gpu" if preload_box else "nvme_stream",
             "io_backend": cache._gblk_archive.stats.backend,
             "direct_io_active": cache._gblk_archive.stats.direct_io_active,
+            "session_open_io": cache._load_io_stats,
         }
 
     # ------------------------------------------------------------------
@@ -735,6 +791,30 @@ class GeoKVL4HFCache(Cache):
         rss_bytes = int(psutil.Process(os.getpid()).memory_info().rss)
         l0 = self.layer_caches.get(0, sample)
 
+        # Combine BOTH `blocks.gblk` AND `index.box` query-time read deltas honestly!
+        gblk_log_b = (
+            int(self._gblk_archive.stats.logical_bytes_read)
+            if self._gblk_archive is not None
+            else log_b
+        )
+        gblk_phys_b = (
+            int(self._gblk_archive.stats.physical_bytes_read)
+            if self._gblk_archive is not None
+            else phys_b
+        )
+        box_log_b = (
+            int(self._box_archive.stats.logical_bytes_read)
+            if self._box_archive is not None
+            else 0
+        )
+        box_phys_b = (
+            int(self._box_archive.stats.physical_bytes_read)
+            if self._box_archive is not None
+            else 0
+        )
+        total_log_b = gblk_log_b + box_log_b
+        total_phys_b = gblk_phys_b + box_phys_b
+
         return {
             "tier": l0.tier,
             "batch_size": sample.batch_size,
@@ -775,6 +855,7 @@ class GeoKVL4HFCache(Cache):
                 "direct_io_active": False if self._gblk_archive is None else self._gblk_archive.stats.direct_io_active,
             },
             "bf16_equivalent_mib": round(bf16_bytes / (1024 * 1024), 3),
+            "session_open_io": self._load_io_stats,
             "decode_telemetry": {
                 "decode_calls": dec_calls,
                 "tier1_calls": t1_calls,
@@ -786,8 +867,12 @@ class GeoKVL4HFCache(Cache):
                 "nvme_read_time_ms": round(nvme_s * 1000.0, 3),
                 "h2d_copy_time_ms": round(h2d_s * 1000.0, 3),
                 "h2d_bytes": h2d_b,
-                "logical_nvme_bytes_read": log_b,
-                "physical_nvme_bytes_read": phys_b,
+                "gblk_logical_nvme_bytes_read": gblk_log_b,
+                "gblk_physical_nvme_bytes_read": gblk_phys_b,
+                "box_logical_nvme_bytes_read": box_log_b,
+                "box_physical_nvme_bytes_read": box_phys_b,
+                "logical_nvme_bytes_read": total_log_b,
+                "physical_nvme_bytes_read": total_phys_b,
                 "gblk_archive_io": None if self._gblk_archive is None else self._gblk_archive.stats.to_dict(),
                 "box_archive_io": None if self._box_archive is None else self._box_archive.stats.to_dict(),
             },
@@ -863,6 +948,7 @@ def geokv_l4_attention_forward(
       prefix reuse, exact prompt scoring, or speculative verification.
     """
     scale = (1.0 / math.sqrt(float(query.shape[-1]))) if scaling is None else float(scaling)
+    sw = get_layer_sliding_window(module, kwargs_sliding_window=kwargs.get("sliding_window"))
     cache = _get_active_l4_cache()
 
     if cache is not None:
@@ -873,15 +959,20 @@ def geokv_l4_attention_forward(
 
             if q_len == 1:
                 # Decode path: Tier-1 pure GeoKV v1 OR Tier-2 CR-Box + NVMe + Paged Stage-1!
-                if cache._step_mask_parsed:
-                    out = lc.decode_attention(
-                        query,
-                        sm_scale=scale,
-                        pad_lens=cache._step_pad_lens,
-                        valid_lens=cache._step_valid_lens,
-                    )
-                else:
-                    out = lc.decode_attention(query, sm_scale=scale, attention_mask=attention_mask)
+                pad_l, val_l = resolve_decode_mask_bounds(
+                    cache=cache,
+                    attention_mask=attention_mask,
+                    total_len=lc.get_seq_length(),
+                    sliding_window=sw,
+                    batch_size=int(query.shape[0]),
+                    device=query.device,
+                )
+                out = lc.decode_attention(
+                    query,
+                    sm_scale=scale,
+                    pad_lens=pad_l,
+                    valid_lens=val_l,
+                )
                 cache.decode_kernel_calls += 1
                 return out.transpose(1, 2).contiguous(), None
 
@@ -938,6 +1029,7 @@ def geokv_l4_attention_forward(
                 unmasked_uniform = (
                     step_pad is None
                     and step_val_full is None
+                    and sw is None
                     and len(set(active_blk_counts)) == 1
                 )
 
@@ -995,10 +1087,15 @@ def geokv_l4_attention_forward(
                         lc._post_turn_probes = 0
                         cur_len = lc.get_seq_length()
                         val_i = torch.clamp(step_val_full, max=cur_len) if step_val_full is not None else None
+                        pad_i = step_pad
+                        if sw is not None and sw > 0 and cur_len > sw:
+                            win_start = cur_len - int(sw)
+                            win_pad = torch.full((b,), win_start, device=query.device, dtype=torch.int32)
+                            pad_i = win_pad if pad_i is None else torch.maximum(pad_i.to(query.device, torch.int32), win_pad)
                         out_i = lc.decode_attention(
                             query[:, :, qi : qi + 1, :],
                             sm_scale=scale,
-                            pad_lens=step_pad,
+                            pad_lens=pad_i,
                             valid_lens=val_i,
                         )
                         out_steps.append(out_i)
@@ -1015,7 +1112,8 @@ def geokv_l4_attention_forward(
 
     causal_flag = (query.shape[2] > 1) if is_causal is None else bool(is_causal)
     attn_out = _prefill_sdpa_memory_safe(
-        query, key, value, attention_mask=attention_mask, scaling=scale, is_causal=causal_flag
+        query, key, value, attention_mask=attention_mask, scaling=scale, is_causal=causal_flag,
+        sliding_window=sw,
     )
     return attn_out.transpose(1, 2).contiguous(), None
 
@@ -1058,18 +1156,32 @@ def patch_model_with_geokv_l4(model: torch.nn.Module) -> Any:
             c = found
         _set_active_l4_cache(c)
         if isinstance(c, GeoKVL4HFCache):
+            c._step_mask_cache.clear()
+            # Validate & parse model-level attention_mask BEFORE layer 0 mutates cache state!
             am = kwargs.get("attention_mask", None)
-            if am is None and len(args) >= 2 and isinstance(args[1], torch.Tensor):
+            if am is None and len(args) >= 2 and isinstance(args[1], (torch.Tensor, dict)):
                 am = args[1]
-            if am is not None and am.ndim in (2, 4):
-                pad_l, val_l = parse_attention_mask_bounds(am, int(am.shape[-1]))
+            if am is None:
+                c._step_pad_lens = None
+                c._step_valid_lens = None
+                c._step_mask_parsed = False
+            elif isinstance(am, dict):
+                for v_m in am.values():
+                    if isinstance(v_m, torch.Tensor) and v_m.shape[-1] > 0:
+                        parse_attention_mask_bounds(v_m, int(v_m.shape[-1]))
+                c._step_pad_lens = None
+                c._step_valid_lens = None
+                c._step_mask_parsed = False
+            elif isinstance(am, torch.Tensor):
+                if am.shape[-1] > 0:
+                    pad_l, val_l = parse_attention_mask_bounds(am, int(am.shape[-1]))
+                else:
+                    pad_l, val_l = None, None
                 c._step_pad_lens = pad_l
                 c._step_valid_lens = val_l
                 c._step_mask_parsed = True
             else:
-                c._step_pad_lens = None
-                c._step_valid_lens = None
-                c._step_mask_parsed = False
+                raise ValueError(f"Unsupported attention_mask type: {type(am).__name__}")
 
     def _post_hook(mod: torch.nn.Module, args: tuple, output: Any) -> None:
         c = _get_active_l4_cache()
@@ -1077,6 +1189,7 @@ def patch_model_with_geokv_l4(model: torch.nn.Module) -> Any:
             c._step_pad_lens = None
             c._step_valid_lens = None
             c._step_mask_parsed = False
+            c._step_mask_cache.clear()
             c._eagp_scores = None
             c._eagp_has_signal = False
         _set_active_l4_cache(None)
