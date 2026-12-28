@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import math
 import threading
+import time
 import warnings
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
@@ -405,6 +406,7 @@ class GeoKVHFCache(Cache):
         num_layers: Optional[int] = None,
         expected_total_len: Optional[int] = None,
         grow_chunk: int = 128,
+        profile_prefill: bool = False,
     ) -> None:
         # Avoid transformers 5.x Cache.__init__ requiring layer classes; initialize minimal attrs cleanly
         self.layers: List[Any] = []
@@ -412,10 +414,16 @@ class GeoKVHFCache(Cache):
         self.num_layers = num_layers
         self.expected_total_len = expected_total_len
         self.grow_chunk = grow_chunk
+        self.profile_prefill = bool(profile_prefill)
         self.layer_caches: Dict[int, GeoKVLayerCache] = {}
         self._last_was_chunked_prefill: Dict[int, bool] = {}
         self.decode_kernel_calls: int = 0
         self.prefill_calls: int = 0
+        self.dequant_calls: int = 0
+        self.dequant_bytes_reconstructed: int = 0
+        self.dequant_time_s: float = 0.0
+        self.append_quant_time_s: float = 0.0
+        self.prefill_sdpa_time_s: float = 0.0
         self._seen_tokens: int = 0
         self._step_pad_lens: Optional[torch.Tensor] = None
         self._step_valid_lens: Optional[torch.Tensor] = None
@@ -531,12 +539,26 @@ class GeoKVHFCache(Cache):
             k_exact, v_exact = lc.exact_unquant_kv_with_incoming(key_states, value_states)
 
         pad_for_append = self._step_pad_lens if (prev_len == 0 and self._step_pad_lens is not None) else None
-        lc.append(
-            key_states,
-            value_states,
-            expected_total_len=self.expected_total_len,
-            pad_lens=pad_for_append,
-        )
+        if self.profile_prefill and t > 1:
+            if key_states.is_cuda:
+                torch.cuda.synchronize(key_states.device)
+            t_a0 = time.perf_counter()
+            lc.append(
+                key_states,
+                value_states,
+                expected_total_len=self.expected_total_len,
+                pad_lens=pad_for_append,
+            )
+            if key_states.is_cuda:
+                torch.cuda.synchronize(key_states.device)
+            self.append_quant_time_s += time.perf_counter() - t_a0
+        else:
+            lc.append(
+                key_states,
+                value_states,
+                expected_total_len=self.expected_total_len,
+                pad_lens=pad_for_append,
+            )
         if layer_idx == 0:
             self._seen_tokens = lc.total_len
 
@@ -558,7 +580,30 @@ class GeoKVHFCache(Cache):
         # Subsequent chunk of chunked prefill (transform already fixed on earlier chunks):
         # transiently reconstruct this ONE layer for causal SDPA.
         self._last_was_chunked_prefill[layer_idx] = True
-        return lc.dequantize_all_bf16()
+        if self.profile_prefill and key_states.is_cuda:
+            torch.cuda.synchronize(key_states.device)
+        t_dq0 = time.perf_counter()
+        k_rec, v_rec = lc.dequantize_all_bf16()
+        if self.profile_prefill and key_states.is_cuda:
+            torch.cuda.synchronize(key_states.device)
+        self.dequant_time_s += time.perf_counter() - t_dq0
+        self.dequant_calls += 1
+        self.dequant_bytes_reconstructed += int(
+            k_rec.numel() * k_rec.element_size() + v_rec.numel() * v_rec.element_size()
+        )
+        return k_rec, v_rec
+
+    def prefill_profile_summary(self) -> Dict[str, Any]:
+        """Return continuation-chunk prefill profiling telemetry."""
+        return {
+            "prefill_calls": self.prefill_calls,
+            "dequant_calls": self.dequant_calls,
+            "dequant_bytes_reconstructed": self.dequant_bytes_reconstructed,
+            "dequant_mib_reconstructed": round(self.dequant_bytes_reconstructed / (1024 * 1024), 2),
+            "dequant_time_ms": round(self.dequant_time_s * 1000.0, 2),
+            "append_quant_time_ms": round(self.append_quant_time_s * 1000.0, 2),
+            "prefill_sdpa_time_ms": round(self.prefill_sdpa_time_s * 1000.0, 2),
+        }
 
     def reset(self) -> None:
         """Reset cache back to an empty, freshly initialized state."""
@@ -566,6 +611,11 @@ class GeoKVHFCache(Cache):
         self._last_was_chunked_prefill.clear()
         self.decode_kernel_calls = 0
         self.prefill_calls = 0
+        self.dequant_calls = 0
+        self.dequant_bytes_reconstructed = 0
+        self.dequant_time_s = 0.0
+        self.append_quant_time_s = 0.0
+        self.prefill_sdpa_time_s = 0.0
         self._seen_tokens = 0
         self._step_pad_lens = None
         self._step_valid_lens = None
@@ -712,10 +762,22 @@ def geokv_attention_forward(
     if cache is not None:
         cache.prefill_calls += 1
     causal_flag = (query.shape[2] > 1) if is_causal is None else bool(is_causal)
-    attn_out = _prefill_sdpa_memory_safe(
-        query, key, value, attention_mask=attention_mask, scaling=scale, is_causal=causal_flag,
-        sliding_window=sw,
-    )
+    if cache is not None and cache.profile_prefill and query.shape[2] > 1:
+        if query.is_cuda:
+            torch.cuda.synchronize(query.device)
+        t_s0 = time.perf_counter()
+        attn_out = _prefill_sdpa_memory_safe(
+            query, key, value, attention_mask=attention_mask, scaling=scale, is_causal=causal_flag,
+            sliding_window=sw,
+        )
+        if query.is_cuda:
+            torch.cuda.synchronize(query.device)
+        cache.prefill_sdpa_time_s += time.perf_counter() - t_s0
+    else:
+        attn_out = _prefill_sdpa_memory_safe(
+            query, key, value, attention_mask=attention_mask, scaling=scale, is_causal=causal_flag,
+            sliding_window=sw,
+        )
     return attn_out.transpose(1, 2).contiguous(), None
 
 

@@ -1409,3 +1409,281 @@ def test_cot_answer_scoring_rejects_right_intermediate_when_final_answer_wrong()
     assert score_cot_answer("So Marcus has $86 left.", 86) == (True, 86)
     assert extract_final_integer_answer("Final answer: 6.5") is None
     assert score_cot_answer("Final answer: 6.5", 6) == (False, None)
+
+
+# ---------------------------------------------------------------------------
+# 10. P1 #7 — Dense Layerwise Prefill Causality, Padding, Sliding Window & Profiling
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("device_name", DEVICES)
+def test_dense_layerwise_prefill_causality_padding_sliding_window_and_profiling(
+    device_name: str,
+) -> None:
+    """P1 #7 regression: `prefill_layerwise_dense` preserves strict causality (0.0 shared-prefix
+    logit diff), left-padded B=2 parity, Mistral sliding_window=4 parity, pre-mutation rejection
+    of non-contiguous masks, and zero `dequantize_all_bf16()` calls vs chunked continuation."""
+    import transformers
+    from geokv.layerwise_prefill import prefill_layerwise_dense
+
+    device = torch.device(device_name)
+    torch.manual_seed(7070)
+    qcfg = transformers.Qwen2Config(
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=512,
+    )
+    model = transformers.Qwen2ForCausalLM(qcfg).to(device=device, dtype=torch.bfloat16).eval()
+
+    shared_prefix = torch.randint(1, 250, (1, 80), device=device, dtype=torch.long)
+    suffix_a = torch.randint(1, 250, (1, 48), device=device, dtype=torch.long)
+    suffix_b = (suffix_a + 23) % 249 + 1
+    inp_a = torch.cat([shared_prefix, suffix_a], dim=1)
+    inp_b = torch.cat([shared_prefix, suffix_b], dim=1)
+
+    geo_cfg = GeoKVConfig(codec="bm", precond_mode="none", sink_size=4, local_window=16, flush_block=16)
+
+    # 1. Strict causality across both GPU and CPU H-staging
+    for h_stg in (("gpu", "cpu") if device.type == "cuda" else ("auto",)):
+        ca = GeoKVHFCache(geo_cfg, num_layers=2)
+        cb = GeoKVHFCache(geo_cfg, num_layers=2)
+        la, sa = prefill_layerwise_dense(
+            model, inp_a, ca, q_chunk_size=32, h_staging=h_stg, return_all_logits=True, profile=True  # type: ignore[arg-type]
+        )
+        lb, _ = prefill_layerwise_dense(
+            model, inp_b, cb, q_chunk_size=32, h_staging=h_stg, return_all_logits=True  # type: ignore[arg-type]
+        )
+        assert sa["dequant_calls"] == 0 and sa["dequant_bytes_reconstructed"] == 0
+        assert ca.dequant_calls == 0 and ca.get_seq_length(0) == 128
+        shared_diff = float((la[:, :80, :] - lb[:, :80, :]).abs().max().item())
+        assert shared_diff == 0.0, f"Layerwise dense causality leak ({device_name}, {h_stg}): {shared_diff}"
+        if device.type == "cuda":
+            with geokv_patched(model), torch.no_grad():
+                dec_out = model(inp_a[:, -1:], past_key_values=ca, use_cache=True)
+            assert torch.isfinite(dec_out.logits).all()
+            assert ca.decode_kernel_calls == 2
+
+    # 2. Verify continuation-chunk profiling counters record dequant calls & bytes honestly
+    c_chunked = GeoKVHFCache(geo_cfg, num_layers=2, profile_prefill=True)
+    with geokv_patched(model), torch.no_grad():
+        _ = model(inp_a[:, :64], past_key_values=c_chunked, use_cache=True)
+        _ = model(inp_a[:, 64:], past_key_values=c_chunked, use_cache=True)
+    prof = c_chunked.prefill_profile_summary()
+    assert prof["dequant_calls"] == 2
+    assert prof["dequant_bytes_reconstructed"] > 0
+
+    # 3. Left-padded B=2 parity + pre-mutation rejection on non-contiguous mask & non-empty cache
+    inp2 = torch.cat([inp_a[:, :64], inp_b[:, :64]], dim=0)
+    am_pad = torch.ones((2, 64), device=device, dtype=torch.long)
+    am_pad[0, :12] = 0
+    pos_ids = (am_pad.long().cumsum(dim=-1) - 1).clamp(min=0)
+    with torch.no_grad():
+        ref2 = model(inp2, attention_mask=am_pad, position_ids=pos_ids, use_cache=False).logits[:, -1:, :].float()
+    c_pad = GeoKVHFCache(geo_cfg, num_layers=2)
+    got2, _ = prefill_layerwise_dense(model, inp2, c_pad, attention_mask=am_pad, q_chunk_size=32)
+    assert float((got2.float() - ref2).abs().max().item()) < 5e-2
+    assert torch.equal(got2.argmax(dim=-1), ref2.argmax(dim=-1))
+
+    # Reject non-empty cache and non-contiguous mask BEFORE mutation!
+    with pytest.raises(ValueError, match="empty GeoKVHFCache"):
+        prefill_layerwise_dense(model, inp2[:, :8], c_pad)
+    c_bad = GeoKVHFCache(geo_cfg, num_layers=2)
+    bad_mask = torch.ones((2, 64), device=device, dtype=torch.long)
+    bad_mask[1, 10:15] = 0
+    with pytest.raises(ValueError, match="Non-contiguous"):
+        prefill_layerwise_dense(model, inp2, c_bad, attention_mask=bad_mask)
+    assert c_bad.get_seq_length(0) == 0 and not c_bad.is_initialized
+
+    # 4. 1-layer Mistral sliding_window=4 parity (rows sharing newest 4 tokens agree!)
+    mcfg = transformers.MistralConfig(
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        sliding_window=4,
+        max_position_embeddings=256,
+    )
+    m_model = transformers.MistralForCausalLM(mcfg).to(device=device, dtype=torch.bfloat16).eval()
+    tail4 = torch.tensor([[17, 55, 91, 203]], device=device, dtype=torch.long)
+    p0 = torch.randint(1, 250, (1, 12), device=device, dtype=torch.long)
+    p1 = (p0 + 41) % 249 + 1
+    m_inp = torch.cat([torch.cat([p0, tail4], dim=1), torch.cat([p1, tail4], dim=1)], dim=0)
+    with torch.no_grad():
+        m_ref = m_model(m_inp, use_cache=False).logits[:, -1:, :].float()
+    c_sw = GeoKVHFCache(geo_cfg, num_layers=1)
+    m_got, _ = prefill_layerwise_dense(m_model, m_inp, c_sw, q_chunk_size=8)
+    assert float((m_got.float() - m_ref).abs().max().item()) < 3e-2
+    assert float((m_got[0].float() - m_got[1].float()).abs().max().item()) < 3e-2
+
+
+# ---------------------------------------------------------------------------
+# 11. P2 #8 — Key-Only vs Value-Only Centering Regression Check
+# ---------------------------------------------------------------------------
+
+
+def test_key_centering_vs_value_centering_regression() -> None:
+    """P2 #8 regression guard: key centering MUST remain enabled by default and strictly
+    outperform value-only centering on high-DC QKV-bias keys (both real Qwen2.5-1.5B when
+    cached locally and exact synthetic QKV-bias fallback)."""
+    import os
+    import torch.nn.functional as F
+    import transformers
+
+    default_cfg = GeoKVConfig()
+    assert default_cfg.center_k is True and default_cfg.center_v is True
+
+    if torch.cuda.is_available():
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        model_id = "Qwen/Qwen2.5-1.5B-Instruct"
+        try:
+            tok = transformers.AutoTokenizer.from_pretrained(model_id, local_files_only=True)
+            try:
+                model = transformers.AutoModelForCausalLM.from_pretrained(
+                    model_id, dtype=torch.bfloat16, device_map="cuda", local_files_only=True, use_kernels=False
+                ).eval()
+            except TypeError:
+                model = transformers.AutoModelForCausalLM.from_pretrained(
+                    model_id, dtype=torch.bfloat16, device_map="cuda", local_files_only=True
+                ).eval()
+        except OSError:
+            model = None
+    else:
+        model = None
+
+    if model is not None:
+        device = torch.device("cuda")
+        num_layers = int(model.config.num_hidden_layers)
+        prose = (
+            "In mathematical physics, orthogonal projections onto compact Lie groups preserve Euclidean inner "
+            "products while dispersing channel-aligned outliers across coordinates. Modern transformer models "
+            "with learned key biases exhibit large static mean vectors per attention head that dominate raw "
+            "vector norms if left uncentered before low-bit spherical quantization. "
+        ) * 30
+        ids = tok(prose, return_tensors="pt").input_ids[:, :576].to(device)
+        pre_ids, ev_ids = ids[:, :512], ids[:, 512:]
+        with torch.no_grad():
+            o_ref = model(pre_ids, use_cache=True, logits_to_keep=1)
+            o_ev = model(ev_ids[:, :-1], past_key_values=o_ref.past_key_values, use_cache=True)
+            ref_l = torch.cat([o_ref.logits[:, -1:, :].float(), o_ev.logits.float()], dim=1)
+            del o_ref, o_ev
+
+            scores = {}
+            for tag, ck, cv in [("key_only", True, False), ("val_only", False, True), ("both", True, True)]:
+                cfg = GeoKVConfig(codec="bm", precond_mode="none", center_k=ck, center_v=cv)
+                cache = GeoKVHFCache(cfg, num_layers=num_layers, expected_total_len=576)
+                with geokv_patched(model):
+                    o0 = model(pre_ids, past_key_values=cache, use_cache=True, logits_to_keep=1)
+                    lgs = [o0.logits[:, -1:, :].float()]
+                    for i in range(ev_ids.shape[1] - 1):
+                        lgs.append(model(ev_ids[:, i : i + 1], past_key_values=cache, use_cache=True).logits.float())
+                lg = torch.cat(lgs, dim=1)
+                top1 = float((lg.argmax(dim=-1) == ref_l.argmax(dim=-1)).float().mean().item())
+                kl = float(
+                    F.kl_div(
+                        F.log_softmax(lg.view(-1, lg.size(-1)), dim=-1),
+                        F.softmax(ref_l.view(-1, ref_l.size(-1)), dim=-1),
+                        reduction="batchmean",
+                    )
+                )
+                scores[tag] = (top1, kl)
+                del cache, lg
+        del model
+        torch.cuda.empty_cache()
+
+        assert scores["key_only"][0] >= 0.80, f"Key-only centering top-1 regressed: {scores}"
+        assert scores["both"][0] >= 0.80, f"Key+Value centering top-1 regressed: {scores}"
+        assert scores["val_only"][0] <= 0.30, f"Expected value-only centering collapse on Qwen2.5: {scores}"
+        assert scores["key_only"][1] < scores["val_only"][1] * 0.1, f"KL separation regressed: {scores}"
+    else:
+        # Pure-CPU fallback on Qwen2.5-like 45x DC-offset keys
+        from geokv.reference import GeoKVOracleHeadNP
+
+        rng = np.random.default_rng(8080)
+        d, l_seq = 128, 256
+        mu_k = rng.standard_normal((1, d)) * 65.0
+        k = mu_k + rng.standard_normal((l_seq, d)) * 1.5
+        v = rng.standard_normal((l_seq, d)) * 1.0
+        q = rng.standard_normal((d,))
+        exact_s = (k @ q) / np.sqrt(d)
+        exact_p = np.exp(exact_s - exact_s.max())
+        exact_p /= exact_p.sum()
+        exact_o = exact_p @ v
+
+        errs = {}
+        for tag, ck, cv in [("key_only", True, False), ("val_only", False, True)]:
+            oc = GeoKVOracleHeadNP(d, GeoKVConfig(codec="bm", center_k=ck, center_v=cv))
+            oc.append(k, v)
+            o_hat = oc.decode_attention_exact_concat(q, sm_scale=1.0 / np.sqrt(d))
+            errs[tag] = float(np.linalg.norm(o_hat - exact_o) / np.linalg.norm(exact_o))
+        assert errs["key_only"] < 0.15 and errs["val_only"] > 0.50, f"Key-vs-value error separation failed: {errs}"
+
+
+# ---------------------------------------------------------------------------
+# 12. P2 #9 — Exact Multi-Query Selector Parity (`gpu` vs `nvme_stream`)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("device_name", DEVICES)
+def test_l4_multiquery_selector_exact_parity_gpu_vs_nvme_stream(
+    tmp_path: pathlib.Path,
+    device_name: str,
+) -> None:
+    """P2 #9 regression guard: `BoxIndexStore.select_topk_multiquery_cpu` MUST return bit-identical
+    ordered block-ID lists across `gpu` and O(1)-RAM `nvme_stream` residencies (including
+    EAGP seeds, multi-chunk streaming Chan variance, and neighbor expansion)."""
+    device = torch.device(device_name)
+    torch.manual_seed(9090)
+    b, h_kv, g, d = 1, 2, 4, 128
+    seq_len = 2400  # 149 cold blocks (> stream_chunk_blocks=32 -> 5 multi-chunk streaming passes!)
+    sess_dir = tmp_path / f"mq_parity_{device_name}"
+
+    l4cfg = GeoKVL4Config(
+        geokv=GeoKVConfig(codec="bm", precond_mode="none"),
+        hot_quant_tokens=128,
+        cold_pool_tokens=128,
+        direct_io=False,
+        storage_dir=str(sess_dir),
+    )
+    with GeoKVL4HFCache(l4cfg, num_layers=1, device=device) as c:
+        lc = c.get_or_create_layer(0, b, h_kv, d, device)
+        lc.ingest_full_prefill(
+            torch.randn((b, h_kv, seq_len, d), device=device, dtype=torch.bfloat16),
+            torch.randn((b, h_kv, seq_len, d), device=device, dtype=torch.bfloat16),
+        )
+        c.save_session(sess_dir)
+
+    q_multi = torch.randn((b, h_kv, g, 24, d), device=device, dtype=torch.bfloat16)
+    sm_scale = 1.0 / (d ** 0.5)
+
+    c_gpu, _ = GeoKVL4HFCache.load_session(
+        sess_dir, device=device_name, index_residency="gpu", direct_io=False, read_only=True
+    )
+    c_str, _ = GeoKVL4HFCache.load_session(
+        sess_dir, device=device_name, index_residency="nvme_stream", direct_io=False, read_only=True
+    )
+    try:
+        st_gpu = c_gpu.layer_caches[0].box_store
+        st_str = c_str.layer_caches[0].box_store
+        assert st_gpu is not None and st_str is not None
+        st_str.stream_chunk_blocks = 32  # Force multi-chunk Chan variance + running Top-K merge
+
+        for eagp in (None, [[17, 63]]):
+            sel_g, cnt_g, prb_g = st_gpu.select_topk_multiquery_cpu(
+                q_multi, k_select=24, sm_scale=sm_scale, eagp_seeds=eagp
+            )
+            sel_s, cnt_s, prb_s = st_str.select_topk_multiquery_cpu(
+                q_multi, k_select=24, sm_scale=sm_scale, eagp_seeds=eagp
+            )
+            assert np.array_equal(cnt_g, cnt_s), f"Count mismatch ({eagp}): {cnt_g} vs {cnt_s}"
+            assert np.array_equal(sel_g, sel_s), f"Selected block-ID mismatch ({eagp}): {sel_g} vs {sel_s}"
+            assert np.array_equal(prb_g, prb_s), f"Probe block-ID mismatch ({eagp}): {prb_g} vs {prb_s}"
+    finally:
+        c_gpu.close()
+        c_str.close()
+
