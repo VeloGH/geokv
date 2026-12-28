@@ -1,0 +1,316 @@
+{
+  "model": "unsloth/Llama-3.2-3B-Instruct",
+  "gpu": {
+    "name": "NVIDIA GeForce RTX 3060",
+    "sm_count": 28,
+    "total_vram_gb": 12.0,
+    "compute_capability": "8.6",
+    "torch_version": "2.11.0+cu128",
+    "transformers_version": "5.27.1"
+  },
+  "num_layers": 28,
+  "num_attention_heads": 24,
+  "num_key_value_heads": 8,
+  "head_dim": 128,
+  "max_position_embeddings": 131072,
+  "yarn_factor": null,
+  "niah": {
+    "depths": [
+      0.05,
+      0.25,
+      0.5,
+      0.75,
+      0.95
+    ],
+    "by_length": {
+      "16384": {
+        "bf16": {
+          "acc": 1.0,
+          "hits": "5/5",
+          "avg_true_bits": 16.0,
+          "avg_ms_per_tok": 253.17,
+          "details": [
+            {
+              "depth": 0.05,
+              "passkey": "334675",
+              "ok": true,
+              "ms_per_tok": 338.13,
+              "generated_text": "334675."
+            },
+            {
+              "depth": 0.25,
+              "passkey": "342594",
+              "ok": true,
+              "ms_per_tok": 276.87,
+              "generated_text": "342594."
+            },
+            {
+              "depth": 0.5,
+              "passkey": "350513",
+              "ok": true,
+              "ms_per_tok": 218.56,
+              "generated_text": "350513."
+            },
+            {
+              "depth": 0.75,
+              "passkey": "358432",
+              "ok": true,
+              "ms_per_tok": 219.13,
+              "generated_text": "358432."
+            },
+            {
+              "depth": 0.95,
+              "passkey": "366351",
+              "ok": true,
+              "ms_per_tok": 213.18,
+              "generated_text": "366351."
+            }
+          ]
+        },
+        "geokv": {
+          "GeoKV-BM": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.689,
+            "avg_ms_per_tok": 349.71,
+            "details": [
+              {
+                "depth": 0.05,
+                "passkey": "334675",
+                "ok": true,
+                "true_bits": 2.689,
+                "ms_per_tok": 1522.07,
+                "generated_text": "334675."
+              },
+              {
+                "depth": 0.25,
+                "passkey": "342594",
+                "ok": true,
+                "true_bits": 2.689,
+                "ms_per_tok": 47.92,
+                "generated_text": "342594."
+              },
+              {
+                "depth": 0.5,
+                "passkey": "350513",
+                "ok": true,
+                "true_bits": 2.689,
+                "ms_per_tok": 78.25,
+                "generated_text": "350513."
+              },
+              {
+                "depth": 0.75,
+                "passkey": "358432",
+                "ok": true,
+                "true_bits": 2.689,
+                "ms_per_tok": 53.67,
+                "generated_text": "358432."
+              },
+              {
+                "depth": 0.95,
+                "passkey": "366351",
+                "ok": true,
+                "true_bits": 2.689,
+                "ms_per_tok": 46.65,
+                "generated_text": "366351."
+              }
+            ]
+          },
+          "GeoKV-VQ": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.6891,
+            "avg_ms_per_tok": 188.3,
+            "details": [
+              {
+                "depth": 0.05,
+                "passkey": "334675",
+                "ok": true,
+                "true_bits": 2.6891,
+                "ms_per_tok": 696.07,
+                "generated_text": "334675."
+              },
+              {
+                "depth": 0.25,
+                "passkey": "342594",
+                "ok": true,
+                "true_bits": 2.6891,
+                "ms_per_tok": 72.65,
+                "generated_text": "342594."
+              },
+              {
+                "depth": 0.5,
+                "passkey": "350513",
+                "ok": true,
+                "true_bits": 2.6891,
+                "ms_per_tok": 64.65,
+                "generated_text": "350513."
+              },
+              {
+                "depth": 0.75,
+                "passkey": "358432",
+                "ok": true,
+                "true_bits": 2.6891,
+                "ms_per_tok": 56.75,
+                "generated_text": "358432."
+              },
+              {
+                "depth": 0.95,
+                "passkey": "366351",
+                "ok": true,
+                "true_bits": 2.6891,
+                "ms_per_tok": 51.39,
+                "generated_text": "366351."
+              }
+            ]
+          }
+        },
+        "baselines": {}
+      },
+      "32768": {
+        "bf16": {
+          "acc": 1.0,
+          "hits": "5/5",
+          "avg_true_bits": 16.0,
+          "avg_ms_per_tok": 8457.2,
+          "details": [
+            {
+              "depth": 0.05,
+              "passkey": "351059",
+              "ok": true,
+              "ms_per_tok": 13388.2,
+              "generated_text": "351059."
+            },
+            {
+              "depth": 0.25,
+              "passkey": "358978",
+              "ok": true,
+              "ms_per_tok": 15050.01,
+              "generated_text": "358978."
+            },
+            {
+              "depth": 0.5,
+              "passkey": "366897",
+              "ok": true,
+              "ms_per_tok": 1545.24,
+              "generated_text": "366897."
+            },
+            {
+              "depth": 0.75,
+              "passkey": "374816",
+              "ok": true,
+              "ms_per_tok": 10276.36,
+              "generated_text": "374816."
+            },
+            {
+              "depth": 0.95,
+              "passkey": "382735",
+              "ok": true,
+              "ms_per_tok": 2026.18,
+              "generated_text": "382735."
+            }
+          ]
+        },
+        "geokv": {
+          "GeoKV-BM": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.6572,
+            "avg_ms_per_tok": 125.73,
+            "details": [
+              {
+                "depth": 0.05,
+                "passkey": "351059",
+                "ok": true,
+                "true_bits": 2.6566,
+                "ms_per_tok": 426.42,
+                "generated_text": "351059\n1 2 3 5 0"
+              },
+              {
+                "depth": 0.25,
+                "passkey": "358978",
+                "ok": true,
+                "true_bits": 2.6574,
+                "ms_per_tok": 50.13,
+                "generated_text": "358978."
+              },
+              {
+                "depth": 0.5,
+                "passkey": "366897",
+                "ok": true,
+                "true_bits": 2.6574,
+                "ms_per_tok": 48.63,
+                "generated_text": "366897."
+              },
+              {
+                "depth": 0.75,
+                "passkey": "374816",
+                "ok": true,
+                "true_bits": 2.6574,
+                "ms_per_tok": 47.01,
+                "generated_text": "374816."
+              },
+              {
+                "depth": 0.95,
+                "passkey": "382735",
+                "ok": true,
+                "true_bits": 2.6574,
+                "ms_per_tok": 56.48,
+                "generated_text": "382735."
+              }
+            ]
+          },
+          "GeoKV-VQ": {
+            "acc": 1.0,
+            "hits": "5/5",
+            "avg_true_bits": 2.6573,
+            "avg_ms_per_tok": 97.76,
+            "details": [
+              {
+                "depth": 0.05,
+                "passkey": "351059",
+                "ok": true,
+                "true_bits": 2.6567,
+                "ms_per_tok": 268.61,
+                "generated_text": "351059\n351059\n351059\n351059\n351"
+              },
+              {
+                "depth": 0.25,
+                "passkey": "358978",
+                "ok": true,
+                "true_bits": 2.6574,
+                "ms_per_tok": 52.56,
+                "generated_text": "358978."
+              },
+              {
+                "depth": 0.5,
+                "passkey": "366897",
+                "ok": true,
+                "true_bits": 2.6574,
+                "ms_per_tok": 66.4,
+                "generated_text": "366897."
+              },
+              {
+                "depth": 0.75,
+                "passkey": "374816",
+                "ok": true,
+                "true_bits": 2.6574,
+                "ms_per_tok": 51.96,
+                "generated_text": "374816."
+              },
+              {
+                "depth": 0.95,
+                "passkey": "382735",
+                "ok": true,
+                "true_bits": 2.6574,
+                "ms_per_tok": 49.26,
+                "generated_text": "382735."
+              }
+            ]
+          }
+        },
+        "baselines": {}
+      }
+    }
+  }
+}

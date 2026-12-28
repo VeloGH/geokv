@@ -561,12 +561,8 @@ def bench_ultra_long_niah_and_multifact(
             except Exception:
                 iso_post_close_rss_delta_mib = None
 
-            # In nvme_stream mode, query 6 evenly-spaced facts (or all if <= 6) across 5%..90% depths!
-            active_q_indices = (
-                np.linspace(0, n_facts - 1, min(6, len(q_indices)), dtype=int).tolist()
-                if (res_mode == "nvme_stream" and len(q_indices) > 6)
-                else q_indices
-            )
+            # Use IDENTICAL query indices across BOTH `gpu` and `nvme_stream` for strict apples-to-apples comparison!
+            active_q_indices = list(q_indices)
 
             gc.collect()
             rss_before_load_mb = proc.memory_info().rss / (1024 * 1024)

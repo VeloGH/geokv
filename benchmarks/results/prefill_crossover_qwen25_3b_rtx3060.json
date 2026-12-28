@@ -1,0 +1,1037 @@
+{
+  "meta": {
+    "model": "Qwen/Qwen2.5-3B-Instruct",
+    "gpu": "NVIDIA GeForce RTX 3060",
+    "compute_capability": "8.6",
+    "vram_gib": 12.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.9.0",
+    "transformers": "5.27.1",
+    "python": "3.12.3",
+    "git_sha": "01d5914",
+    "command": "python benchmarks/bench_prefill_crossover.py --model Qwen/Qwen2.5-3B-Instruct --shapes 1x32768,4x8192 --horizons 32,128,256,512 --chunk-size 2048 --codec bm --offline --out benchmarks\\results\\prefill_crossover_qwen25_3b_rtx3060.json",
+    "timestamp": "2026-12-28T13:32:32Z",
+    "horizons": [
+      32,
+      128,
+      256,
+      512
+    ],
+    "chunk_size": 2048,
+    "codec": "bm"
+  },
+  "configs": {
+    "B1_L32768": {
+      "batch_size": 1,
+      "seq_len": 32768,
+      "runs": {
+        "bf16_prealloc_cudnn": {
+          "mode": "bf16_prealloc_cudnn",
+          "ttft_s": 26.3536,
+          "ttft_ms": 26353.56,
+          "kv_mib": 1170.0,
+          "kv_bytes": 1226833920,
+          "true_bits_per_elem": 16.0005,
+          "base_vram_mib": 5895.8,
+          "peak_vram_mib": 7547.2,
+          "prefill_profile": {
+            "cudnn_decode_hits": 18396,
+            "cudnn_decode_fallbacks": 0
+          },
+          "horizons": {
+            "32": {
+              "wall_time_s": 27.7872,
+              "decode_time_s": 1.4336,
+              "decode_tok_per_s": 21.62,
+              "wall_tok_per_s": 1.15,
+              "median_itl_ms": 45.28,
+              "p95_itl_ms": 64.78,
+              "max_itl_ms": 68.63
+            },
+            "128": {
+              "wall_time_s": 32.6554,
+              "decode_time_s": 6.3018,
+              "decode_tok_per_s": 20.15,
+              "wall_tok_per_s": 3.92,
+              "median_itl_ms": 45.4,
+              "p95_itl_ms": 78.9,
+              "max_itl_ms": 124.13
+            },
+            "256": {
+              "wall_time_s": 38.0856,
+              "decode_time_s": 11.7321,
+              "decode_tok_per_s": 21.74,
+              "wall_tok_per_s": 6.72,
+              "median_itl_ms": 42.38,
+              "p95_itl_ms": 67.47,
+              "max_itl_ms": 124.13
+            },
+            "512": {
+              "wall_time_s": 48.2864,
+              "decode_time_s": 21.9328,
+              "decode_tok_per_s": 23.3,
+              "wall_tok_per_s": 10.6,
+              "median_itl_ms": 39.81,
+              "p95_itl_ms": 62.87,
+              "max_itl_ms": 124.13
+            }
+          },
+          "gen_prefix_ids_row0": [
+            323,
+            1430,
+            311,
+            1281,
+            862,
+            1616,
+            311,
+            11657,
+            5128,
+            659,
+            4710,
+            576,
+            1874,
+            315,
+            220,
+            16,
+            20,
+            2953,
+            879,
+            1865,
+            279,
+            4774,
+            311,
+            12449,
+            279,
+            1790,
+            6556,
+            572,
+            6069,
+            553,
+            71574,
+            13029
+          ]
+        },
+        "geokv_layerwise_gpu": {
+          "mode": "geokv_layerwise_gpu",
+          "ttft_s": 16.9526,
+          "ttft_ms": 16952.65,
+          "kv_mib": 193.98,
+          "kv_bytes": 203401480,
+          "true_bits_per_elem": 2.6528,
+          "base_vram_mib": 5895.8,
+          "peak_vram_mib": 6523.3,
+          "prefill_profile": {
+            "seq_len": 32768,
+            "batch_size": 1,
+            "num_layers": 36,
+            "h_staging": "gpu",
+            "kv_staging": "gpu",
+            "native_full_sdpa_layers": 36,
+            "dequant_calls": 0,
+            "dequant_bytes_reconstructed": 0,
+            "host_xfer_mib": 0.0,
+            "prefill_time_s": 16.9525,
+            "prefill_tok_per_s": 1932.9,
+            "peak_vram_mib": 6523.31,
+            "breakdown_ms": {
+              "embed": 5.82,
+              "proj_rope": 1204.44,
+              "sdpa": 6822.08,
+              "mlp": 7735.98,
+              "host_xfer": 0.0,
+              "quant_pack": 1048.08,
+              "lm_head": 2.08
+            }
+          },
+          "horizons": {
+            "32": {
+              "wall_time_s": 18.2213,
+              "decode_time_s": 1.2687,
+              "decode_tok_per_s": 24.44,
+              "wall_tok_per_s": 1.76,
+              "median_itl_ms": 35.61,
+              "p95_itl_ms": 72.29,
+              "max_itl_ms": 101.07
+            },
+            "128": {
+              "wall_time_s": 22.1762,
+              "decode_time_s": 5.2235,
+              "decode_tok_per_s": 24.31,
+              "wall_tok_per_s": 5.77,
+              "median_itl_ms": 35.32,
+              "p95_itl_ms": 92.82,
+              "max_itl_ms": 147.88
+            },
+            "256": {
+              "wall_time_s": 27.5344,
+              "decode_time_s": 10.5817,
+              "decode_tok_per_s": 24.1,
+              "wall_tok_per_s": 9.3,
+              "median_itl_ms": 35.34,
+              "p95_itl_ms": 92.45,
+              "max_itl_ms": 147.88
+            },
+            "512": {
+              "wall_time_s": 38.4532,
+              "decode_time_s": 21.5005,
+              "decode_tok_per_s": 23.77,
+              "wall_tok_per_s": 13.31,
+              "median_itl_ms": 35.64,
+              "p95_itl_ms": 94.29,
+              "max_itl_ms": 199.26
+            }
+          },
+          "gen_prefix_ids_row0": [
+            323,
+            1430,
+            311,
+            1281,
+            862,
+            1616,
+            311,
+            11657,
+            5128,
+            659,
+            4710,
+            576,
+            1874,
+            315,
+            220,
+            17,
+            15,
+            2953,
+            879,
+            1030,
+            25882,
+            279,
+            4787,
+            16134,
+            8776,
+            389,
+            279,
+            23946,
+            323,
+            279,
+            220,
+            16
+          ]
+        },
+        "geokv_layerwise_cpuh": {
+          "mode": "geokv_layerwise_cpuh",
+          "ttft_s": 19.8383,
+          "ttft_ms": 19838.26,
+          "kv_mib": 193.98,
+          "kv_bytes": 203401480,
+          "true_bits_per_elem": 2.6528,
+          "base_vram_mib": 5895.8,
+          "peak_vram_mib": 6403.3,
+          "prefill_profile": {
+            "seq_len": 32768,
+            "batch_size": 1,
+            "num_layers": 36,
+            "h_staging": "cpu",
+            "kv_staging": "gpu",
+            "native_full_sdpa_layers": 36,
+            "dequant_calls": 0,
+            "dequant_bytes_reconstructed": 0,
+            "host_xfer_mib": 13952.0,
+            "prefill_time_s": 19.8379,
+            "prefill_tok_per_s": 1651.8,
+            "peak_vram_mib": 6403.31,
+            "breakdown_ms": {
+              "embed": 39.66,
+              "proj_rope": 1236.63,
+              "sdpa": 6641.41,
+              "mlp": 8007.26,
+              "host_xfer": 2728.49,
+              "quant_pack": 1138.09,
+              "lm_head": 2.17
+            }
+          },
+          "horizons": {
+            "32": {
+              "wall_time_s": 21.2258,
+              "decode_time_s": 1.3875,
+              "decode_tok_per_s": 22.34,
+              "wall_tok_per_s": 1.51,
+              "median_itl_ms": 38.26,
+              "p95_itl_ms": 81.68,
+              "max_itl_ms": 127.13
+            },
+            "128": {
+              "wall_time_s": 25.1427,
+              "decode_time_s": 5.3044,
+              "decode_tok_per_s": 23.94,
+              "wall_tok_per_s": 5.09,
+              "median_itl_ms": 34.78,
+              "p95_itl_ms": 91.47,
+              "max_itl_ms": 175.59
+            },
+            "256": {
+              "wall_time_s": 30.2135,
+              "decode_time_s": 10.3752,
+              "decode_tok_per_s": 24.58,
+              "wall_tok_per_s": 8.47,
+              "median_itl_ms": 34.33,
+              "p95_itl_ms": 93.89,
+              "max_itl_ms": 175.59
+            },
+            "512": {
+              "wall_time_s": 41.4373,
+              "decode_time_s": 21.5991,
+              "decode_tok_per_s": 23.66,
+              "wall_tok_per_s": 12.36,
+              "median_itl_ms": 35.35,
+              "p95_itl_ms": 93.58,
+              "max_itl_ms": 175.59
+            }
+          },
+          "gen_prefix_ids_row0": [
+            323,
+            1430,
+            311,
+            1281,
+            862,
+            1616,
+            311,
+            11657,
+            5128,
+            659,
+            4710,
+            576,
+            1874,
+            315,
+            220,
+            17,
+            15,
+            2953,
+            879,
+            1030,
+            25882,
+            279,
+            4787,
+            16134,
+            8776,
+            389,
+            279,
+            23946,
+            323,
+            279,
+            220,
+            16
+          ]
+        },
+        "geokv_chunked": {
+          "mode": "geokv_chunked",
+          "ttft_s": 29.0535,
+          "ttft_ms": 29053.47,
+          "kv_mib": 193.98,
+          "kv_bytes": 203401480,
+          "true_bits_per_elem": 2.6528,
+          "base_vram_mib": 5895.8,
+          "peak_vram_mib": 6605.6,
+          "prefill_profile": {
+            "prefill_calls": 576,
+            "dequant_calls": 540,
+            "dequant_bytes_reconstructed": 10192158720,
+            "dequant_mib_reconstructed": 9720.0,
+            "dequant_time_ms": 2777.17,
+            "append_quant_time_ms": 1630.17,
+            "prefill_sdpa_time_ms": 15679.53
+          },
+          "horizons": {
+            "32": {
+              "wall_time_s": 30.2674,
+              "decode_time_s": 1.214,
+              "decode_tok_per_s": 25.54,
+              "wall_tok_per_s": 1.06,
+              "median_itl_ms": 33.41,
+              "p95_itl_ms": 74.14,
+              "max_itl_ms": 108.5
+            },
+            "128": {
+              "wall_time_s": 34.1659,
+              "decode_time_s": 5.1124,
+              "decode_tok_per_s": 24.84,
+              "wall_tok_per_s": 3.75,
+              "median_itl_ms": 34.4,
+              "p95_itl_ms": 99.08,
+              "max_itl_ms": 138.03
+            },
+            "256": {
+              "wall_time_s": 39.4424,
+              "decode_time_s": 10.389,
+              "decode_tok_per_s": 24.55,
+              "wall_tok_per_s": 6.49,
+              "median_itl_ms": 35.03,
+              "p95_itl_ms": 101.42,
+              "max_itl_ms": 140.27
+            },
+            "512": {
+              "wall_time_s": 69.4847,
+              "decode_time_s": 40.4312,
+              "decode_tok_per_s": 12.64,
+              "wall_tok_per_s": 7.37,
+              "median_itl_ms": 43.63,
+              "p95_itl_ms": 169.99,
+              "max_itl_ms": 826.25
+            }
+          },
+          "gen_prefix_ids_row0": [
+            323,
+            1430,
+            311,
+            1281,
+            862,
+            1616,
+            311,
+            279,
+            14639,
+            659,
+            4710,
+            284,
+            284,
+            284,
+            2274,
+            220,
+            17,
+            303,
+            64556,
+            14489,
+            5546,
+            20566,
+            284,
+            284,
+            284,
+            4710,
+            576,
+            2274,
+            220,
+            17,
+            303,
+            64556
+          ]
+        },
+        "bf16_dynamic_cudnn": {
+          "mode": "bf16_dynamic_cudnn",
+          "ttft_s": 27.3286,
+          "ttft_ms": 27328.58,
+          "kv_mib": 1169.96,
+          "kv_bytes": 1226797056,
+          "true_bits_per_elem": 16.0,
+          "base_vram_mib": 5895.8,
+          "peak_vram_mib": 7913.1,
+          "prefill_profile": {},
+          "horizons": {
+            "32": {
+              "wall_time_s": 37.8425,
+              "decode_time_s": 10.5139,
+              "decode_tok_per_s": 2.95,
+              "wall_tok_per_s": 0.85,
+              "median_itl_ms": 337.77,
+              "p95_itl_ms": 360.29,
+              "max_itl_ms": 385.72
+            },
+            "128": {
+              "wall_time_s": 70.1909,
+              "decode_time_s": 42.8624,
+              "decode_tok_per_s": 2.96,
+              "wall_tok_per_s": 1.82,
+              "median_itl_ms": 332.52,
+              "p95_itl_ms": 384.86,
+              "max_itl_ms": 699.25
+            },
+            "256": {
+              "wall_time_s": 113.4908,
+              "decode_time_s": 86.1622,
+              "decode_tok_per_s": 2.96,
+              "wall_tok_per_s": 2.26,
+              "median_itl_ms": 332.98,
+              "p95_itl_ms": 379.86,
+              "max_itl_ms": 699.25
+            },
+            "512": {
+              "wall_time_s": 194.8039,
+              "decode_time_s": 167.4753,
+              "decode_tok_per_s": 3.05,
+              "wall_tok_per_s": 2.63,
+              "median_itl_ms": 325.21,
+              "p95_itl_ms": 359.22,
+              "max_itl_ms": 745.44
+            }
+          },
+          "gen_prefix_ids_row0": [
+            323,
+            1430,
+            311,
+            1281,
+            862,
+            1616,
+            311,
+            11657,
+            5128,
+            659,
+            4710,
+            576,
+            1874,
+            315,
+            220,
+            16,
+            20,
+            2953,
+            879,
+            1033,
+            2058,
+            13675,
+            389,
+            279,
+            23946,
+            6635,
+            311,
+            1430,
+            311,
+            1281,
+            862,
+            1616
+          ]
+        }
+      },
+      "first_measured_win": {
+        "geokv_chunked": {
+          "first_win_vs_bf16_prealloc_cudnn": "none",
+          "first_win_vs_bf16_dynamic_cudnn": 32
+        },
+        "geokv_layerwise_gpu": {
+          "first_win_vs_bf16_prealloc_cudnn": 32,
+          "first_win_vs_bf16_dynamic_cudnn": 32
+        },
+        "geokv_layerwise_cpuh": {
+          "first_win_vs_bf16_prealloc_cudnn": 32,
+          "first_win_vs_bf16_dynamic_cudnn": 32
+        }
+      },
+      "paired_quality": {
+        "eval_tokens": 64,
+        "bf16_ppl": 15.55229,
+        "geokv_chunked": {
+          "ppl": 15.95439,
+          "rel_ppl_pct": 2.585,
+          "mean_kl": 0.05654,
+          "top1_match_pct": 87.5
+        },
+        "geokv_layerwise_gpu": {
+          "ppl": 15.94953,
+          "rel_ppl_pct": 2.554,
+          "mean_kl": 0.018642,
+          "top1_match_pct": 92.19
+        }
+      }
+    },
+    "B4_L8192": {
+      "batch_size": 4,
+      "seq_len": 8192,
+      "runs": {
+        "bf16_prealloc_cudnn": {
+          "mode": "bf16_prealloc_cudnn",
+          "ttft_s": 14.2514,
+          "ttft_ms": 14251.45,
+          "kv_mib": 1224.0,
+          "kv_bytes": 1283457024,
+          "true_bits_per_elem": 16.0018,
+          "base_vram_mib": 5895.8,
+          "peak_vram_mib": 7436.8,
+          "prefill_profile": {
+            "cudnn_decode_hits": 18396,
+            "cudnn_decode_fallbacks": 0
+          },
+          "horizons": {
+            "32": {
+              "wall_time_s": 18.1516,
+              "decode_time_s": 3.9002,
+              "decode_tok_per_s": 31.79,
+              "wall_tok_per_s": 7.05,
+              "median_itl_ms": 126.61,
+              "p95_itl_ms": 187.13,
+              "max_itl_ms": 266.64
+            },
+            "128": {
+              "wall_time_s": 30.6576,
+              "decode_time_s": 16.4061,
+              "decode_tok_per_s": 30.96,
+              "wall_tok_per_s": 16.7,
+              "median_itl_ms": 126.61,
+              "p95_itl_ms": 193.95,
+              "max_itl_ms": 321.95
+            },
+            "256": {
+              "wall_time_s": 45.7689,
+              "decode_time_s": 31.5175,
+              "decode_tok_per_s": 32.36,
+              "wall_tok_per_s": 22.37,
+              "median_itl_ms": 116.41,
+              "p95_itl_ms": 202.17,
+              "max_itl_ms": 321.95
+            },
+            "512": {
+              "wall_time_s": 74.9708,
+              "decode_time_s": 60.7194,
+              "decode_tok_per_s": 33.66,
+              "wall_tok_per_s": 27.32,
+              "median_itl_ms": 109.97,
+              "p95_itl_ms": 194.4,
+              "max_itl_ms": 426.24
+            }
+          },
+          "gen_prefix_ids_row0": [
+            315,
+            569,
+            12,
+            31,
+            1042,
+            330,
+            9487,
+            1154,
+            279,
+            5492,
+            77192,
+            518,
+            1372,
+            220,
+            19,
+            21,
+            389,
+            279,
+            2274,
+            66193,
+            8007,
+            220,
+            16,
+            15,
+            15,
+            389,
+            220,
+            16,
+            20,
+            6058,
+            220,
+            17
+          ]
+        },
+        "geokv_layerwise_gpu": {
+          "mode": "geokv_layerwise_gpu",
+          "ttft_s": 13.0758,
+          "ttft_ms": 13075.77,
+          "kv_mib": 207.49,
+          "kv_bytes": 217571080,
+          "true_bits_per_elem": 2.7126,
+          "base_vram_mib": 5895.8,
+          "peak_vram_mib": 6527.7,
+          "prefill_profile": {
+            "seq_len": 8192,
+            "batch_size": 4,
+            "num_layers": 36,
+            "h_staging": "gpu",
+            "kv_staging": "gpu",
+            "native_full_sdpa_layers": 36,
+            "dequant_calls": 0,
+            "dequant_bytes_reconstructed": 0,
+            "host_xfer_mib": 0.0,
+            "prefill_time_s": 13.0755,
+            "prefill_tok_per_s": 2506.1,
+            "peak_vram_mib": 6527.7,
+            "breakdown_ms": {
+              "embed": 6.56,
+              "proj_rope": 1425.97,
+              "sdpa": 2346.56,
+              "mlp": 8306.37,
+              "host_xfer": 0.0,
+              "quant_pack": 774.87,
+              "lm_head": 2.43
+            }
+          },
+          "horizons": {
+            "32": {
+              "wall_time_s": 16.9949,
+              "decode_time_s": 3.9191,
+              "decode_tok_per_s": 31.64,
+              "wall_tok_per_s": 7.53,
+              "median_itl_ms": 100.32,
+              "p95_itl_ms": 248.9,
+              "max_itl_ms": 385.02
+            },
+            "128": {
+              "wall_time_s": 28.7203,
+              "decode_time_s": 15.6445,
+              "decode_tok_per_s": 32.47,
+              "wall_tok_per_s": 17.83,
+              "median_itl_ms": 107.74,
+              "p95_itl_ms": 233.74,
+              "max_itl_ms": 436.35
+            },
+            "256": {
+              "wall_time_s": 45.3471,
+              "decode_time_s": 32.2713,
+              "decode_tok_per_s": 31.61,
+              "wall_tok_per_s": 22.58,
+              "median_itl_ms": 105.98,
+              "p95_itl_ms": 272.36,
+              "max_itl_ms": 436.35
+            },
+            "512": {
+              "wall_time_s": 77.4434,
+              "decode_time_s": 64.3677,
+              "decode_tok_per_s": 31.76,
+              "wall_tok_per_s": 26.45,
+              "median_itl_ms": 105.1,
+              "p95_itl_ms": 274.78,
+              "max_itl_ms": 485.29
+            }
+          },
+          "gen_prefix_ids_row0": [
+            315,
+            569,
+            12,
+            31,
+            1042,
+            330,
+            9487,
+            1154,
+            279,
+            5492,
+            77192,
+            518,
+            1372,
+            220,
+            19,
+            21,
+            389,
+            279,
+            2274,
+            66193,
+            8007,
+            220,
+            16,
+            15,
+            15,
+            389,
+            220,
+            16,
+            20,
+            6058,
+            220,
+            17
+          ]
+        },
+        "geokv_layerwise_cpuh": {
+          "mode": "geokv_layerwise_cpuh",
+          "ttft_s": 17.9657,
+          "ttft_ms": 17965.7,
+          "kv_mib": 207.49,
+          "kv_bytes": 217571080,
+          "true_bits_per_elem": 2.7126,
+          "base_vram_mib": 5895.8,
+          "peak_vram_mib": 6407.7,
+          "prefill_profile": {
+            "seq_len": 8192,
+            "batch_size": 4,
+            "num_layers": 36,
+            "h_staging": "cpu",
+            "kv_staging": "gpu",
+            "native_full_sdpa_layers": 36,
+            "dequant_calls": 0,
+            "dequant_bytes_reconstructed": 0,
+            "host_xfer_mib": 13952.0,
+            "prefill_time_s": 17.9654,
+            "prefill_tok_per_s": 1824.0,
+            "peak_vram_mib": 6407.7,
+            "breakdown_ms": {
+              "embed": 52.74,
+              "proj_rope": 1544.09,
+              "sdpa": 1743.23,
+              "mlp": 8216.27,
+              "host_xfer": 5521.56,
+              "quant_pack": 797.24,
+              "lm_head": 4.02
+            }
+          },
+          "horizons": {
+            "32": {
+              "wall_time_s": 22.0453,
+              "decode_time_s": 4.0796,
+              "decode_tok_per_s": 30.4,
+              "wall_tok_per_s": 5.81,
+              "median_itl_ms": 111.93,
+              "p95_itl_ms": 260.26,
+              "max_itl_ms": 333.81
+            },
+            "128": {
+              "wall_time_s": 34.1304,
+              "decode_time_s": 16.1647,
+              "decode_tok_per_s": 31.43,
+              "wall_tok_per_s": 15.0,
+              "median_itl_ms": 107.0,
+              "p95_itl_ms": 318.55,
+              "max_itl_ms": 449.91
+            },
+            "256": {
+              "wall_time_s": 49.7887,
+              "decode_time_s": 31.823,
+              "decode_tok_per_s": 32.05,
+              "wall_tok_per_s": 20.57,
+              "median_itl_ms": 103.9,
+              "p95_itl_ms": 317.6,
+              "max_itl_ms": 601.97
+            },
+            "512": {
+              "wall_time_s": 80.7024,
+              "decode_time_s": 62.7367,
+              "decode_tok_per_s": 32.58,
+              "wall_tok_per_s": 25.38,
+              "median_itl_ms": 102.97,
+              "p95_itl_ms": 273.49,
+              "max_itl_ms": 664.81
+            }
+          },
+          "gen_prefix_ids_row0": [
+            315,
+            569,
+            12,
+            31,
+            1042,
+            330,
+            9487,
+            1154,
+            279,
+            5492,
+            77192,
+            518,
+            1372,
+            220,
+            19,
+            21,
+            389,
+            279,
+            2274,
+            66193,
+            8007,
+            220,
+            16,
+            15,
+            15,
+            389,
+            220,
+            16,
+            20,
+            6058,
+            220,
+            17
+          ]
+        },
+        "geokv_chunked": {
+          "mode": "geokv_chunked",
+          "ttft_s": 21.9934,
+          "ttft_ms": 21993.37,
+          "kv_mib": 207.49,
+          "kv_bytes": 217571080,
+          "true_bits_per_elem": 2.7126,
+          "base_vram_mib": 5895.8,
+          "peak_vram_mib": 6435.1,
+          "prefill_profile": {
+            "prefill_calls": 576,
+            "dequant_calls": 540,
+            "dequant_bytes_reconstructed": 10192158720,
+            "dequant_mib_reconstructed": 9720.0,
+            "dequant_time_ms": 2918.84,
+            "append_quant_time_ms": 4063.99,
+            "prefill_sdpa_time_ms": 5432.46
+          },
+          "horizons": {
+            "32": {
+              "wall_time_s": 26.175,
+              "decode_time_s": 4.1816,
+              "decode_tok_per_s": 29.65,
+              "wall_tok_per_s": 4.89,
+              "median_itl_ms": 104.41,
+              "p95_itl_ms": 327.73,
+              "max_itl_ms": 348.8
+            },
+            "128": {
+              "wall_time_s": 38.6527,
+              "decode_time_s": 16.6593,
+              "decode_tok_per_s": 30.49,
+              "wall_tok_per_s": 13.25,
+              "median_itl_ms": 111.88,
+              "p95_itl_ms": 300.11,
+              "max_itl_ms": 422.22
+            },
+            "256": {
+              "wall_time_s": 56.2496,
+              "decode_time_s": 34.2563,
+              "decode_tok_per_s": 29.78,
+              "wall_tok_per_s": 18.2,
+              "median_itl_ms": 114.03,
+              "p95_itl_ms": 316.03,
+              "max_itl_ms": 422.22
+            },
+            "512": {
+              "wall_time_s": 70.2684,
+              "decode_time_s": 48.275,
+              "decode_tok_per_s": 42.34,
+              "wall_tok_per_s": 29.15,
+              "median_itl_ms": 89.68,
+              "p95_itl_ms": 221.15,
+              "max_itl_ms": 422.22
+            }
+          },
+          "gen_prefix_ids_row0": [
+            315,
+            569,
+            12,
+            31,
+            1042,
+            330,
+            9487,
+            1154,
+            279,
+            5492,
+            572,
+            28926,
+            311,
+            1372,
+            220,
+            18,
+            21,
+            389,
+            279,
+            8007,
+            220,
+            16,
+            15,
+            15,
+            389,
+            220,
+            16,
+            6652,
+            220,
+            17,
+            15,
+            16
+          ]
+        },
+        "bf16_dynamic_cudnn": {
+          "mode": "bf16_dynamic_cudnn",
+          "ttft_s": 14.0479,
+          "ttft_ms": 14047.92,
+          "kv_mib": 1223.86,
+          "kv_bytes": 1283309568,
+          "true_bits_per_elem": 16.0,
+          "base_vram_mib": 5895.8,
+          "peak_vram_mib": 8007.9,
+          "prefill_profile": {},
+          "horizons": {
+            "32": {
+              "wall_time_s": 23.8421,
+              "decode_time_s": 9.7942,
+              "decode_tok_per_s": 12.66,
+              "wall_tok_per_s": 5.37,
+              "median_itl_ms": 313.92,
+              "p95_itl_ms": 331.41,
+              "max_itl_ms": 338.12
+            },
+            "128": {
+              "wall_time_s": 52.6901,
+              "decode_time_s": 38.6422,
+              "decode_tok_per_s": 13.15,
+              "wall_tok_per_s": 9.72,
+              "median_itl_ms": 301.37,
+              "p95_itl_ms": 324.86,
+              "max_itl_ms": 338.12
+            },
+            "256": {
+              "wall_time_s": 92.3776,
+              "decode_time_s": 78.3297,
+              "decode_tok_per_s": 13.02,
+              "wall_tok_per_s": 11.08,
+              "median_itl_ms": 307.07,
+              "p95_itl_ms": 318.98,
+              "max_itl_ms": 338.12
+            },
+            "512": {
+              "wall_time_s": 173.4541,
+              "decode_time_s": 159.4062,
+              "decode_tok_per_s": 12.82,
+              "wall_tok_per_s": 11.81,
+              "median_itl_ms": 312.43,
+              "p95_itl_ms": 324.65,
+              "max_itl_ms": 352.24
+            }
+          },
+          "gen_prefix_ids_row0": [
+            315,
+            569,
+            12,
+            31,
+            1042,
+            330,
+            9487,
+            1154,
+            279,
+            5492,
+            77192,
+            518,
+            1372,
+            220,
+            19,
+            21,
+            389,
+            279,
+            2274,
+            66193,
+            8007,
+            220,
+            16,
+            15,
+            15,
+            389,
+            220,
+            16,
+            20,
+            6058,
+            220,
+            17
+          ]
+        }
+      },
+      "first_measured_win": {
+        "geokv_chunked": {
+          "first_win_vs_bf16_prealloc_cudnn": 512,
+          "first_win_vs_bf16_dynamic_cudnn": 128
+        },
+        "geokv_layerwise_gpu": {
+          "first_win_vs_bf16_prealloc_cudnn": 32,
+          "first_win_vs_bf16_dynamic_cudnn": 32
+        },
+        "geokv_layerwise_cpuh": {
+          "first_win_vs_bf16_prealloc_cudnn": "none",
+          "first_win_vs_bf16_dynamic_cudnn": 32
+        }
+      },
+      "paired_quality": {
+        "eval_tokens": 64,
+        "bf16_ppl": 2.69922,
+        "geokv_chunked": {
+          "ppl": 2.93801,
+          "rel_ppl_pct": 8.847,
+          "mean_kl": 0.032176,
+          "top1_match_pct": 92.19
+        },
+        "geokv_layerwise_gpu": {
+          "ppl": 2.88954,
+          "rel_ppl_pct": 7.051,
+          "mean_kl": 0.012027,
+          "top1_match_pct": 95.31
+        }
+      }
+    }
+  }
+}

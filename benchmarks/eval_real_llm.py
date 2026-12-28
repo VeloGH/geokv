@@ -22,6 +22,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import json
 import math
@@ -30,17 +31,72 @@ import pathlib
 import re
 import time
 import warnings
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 import transformers
 from datasets import load_dataset
 from transformers.generation.logits_process import LogitsProcessor, LogitsProcessorList
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from geokv.config import GeoKVConfig
 from geokv.hf_baselines import BaselineConfig, BaselineHFCache, baseline_patched
-from geokv.hf_cache import GeoKVHFCache, geokv_patched
+from geokv.hf_cache import GeoKVHFCache, _prefill_sdpa_memory_safe, geokv_patched
+
+
+def _bf16_safe_prefill_attention(
+    module: torch.nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: Optional[torch.Tensor],
+    dropout: float = 0.0,
+    scaling: Optional[float] = None,
+    is_causal: Optional[bool] = None,
+    **kwargs: Any,
+) -> Tuple[torch.Tensor, None]:
+    scale = (1.0 / math.sqrt(float(query.shape[-1]))) if scaling is None else float(scaling)
+    g = query.shape[1] // key.shape[1]
+    if query.shape[2] == 1:
+        out = F.scaled_dot_product_attention(
+            query, key, value, attn_mask=attention_mask, is_causal=False, scale=scale, enable_gqa=(g > 1)
+        )
+        return out.transpose(1, 2).contiguous(), None
+    causal_flag = True if is_causal is None else bool(is_causal)
+    out = _prefill_sdpa_memory_safe(
+        query, key, value, attention_mask=attention_mask, scaling=scale, is_causal=causal_flag
+    )
+    return out.transpose(1, 2).contiguous(), None
+
+
+@contextlib.contextmanager
+def _bf16_memory_safe_prefill(model: torch.nn.Module) -> Iterator[None]:
+    """Use memory-safe fused SDPA during long BF16 chunked prefill (prevents Windows MATH OOM)."""
+    ALL_ATTENTION_FUNCTIONS["bf16_safe_prefill"] = _bf16_safe_prefill_attention
+    try:
+        from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS
+
+        sdpa_mask_fn = ALL_MASK_ATTENTION_FUNCTIONS.get("sdpa")
+        if sdpa_mask_fn is not None:
+            if "bf16_safe_prefill" not in ALL_MASK_ATTENTION_FUNCTIONS:
+                ALL_MASK_ATTENTION_FUNCTIONS["bf16_safe_prefill"] = sdpa_mask_fn
+            gm = getattr(ALL_MASK_ATTENTION_FUNCTIONS, "_global_mapping", None)
+            if isinstance(gm, dict) and "bf16_safe_prefill" not in gm:
+                gm["bf16_safe_prefill"] = sdpa_mask_fn
+    except ImportError:
+        pass
+    orig = getattr(model.config, "_attn_implementation", "sdpa")
+    model.config._attn_implementation = "bf16_safe_prefill"
+    base = getattr(model, "model", model)
+    if hasattr(base, "config"):
+        base.config._attn_implementation = "bf16_safe_prefill"
+    try:
+        yield
+    finally:
+        model.config._attn_implementation = orig
+        if hasattr(base, "config"):
+            base.config._attn_implementation = orig
 
 
 # ---------------------------------------------------------------------------
@@ -133,6 +189,8 @@ def _prefill_chunked(
         cache = out.past_key_values
         last_logits = out.logits[:, -1:, :]
         del out
+        if input_ids.is_cuda and seq_len > eff_chunk:
+            torch.cuda.empty_cache()
     assert last_logits is not None
     return last_logits
 
@@ -457,31 +515,43 @@ def eval_niah(
         kv_bf16_est = 2 * num_layers * model.config.num_key_value_heads * target_len * (
             model.config.hidden_size // model.config.num_attention_heads
         ) * 2
-        if kv_bf16_est < int(free_b * 0.55):
+        if kv_bf16_est < int(free_b * 0.80):
             hits_b = 0
             tested_b = 0
+            ms_b_list: List[float] = []
             b_details = []
             for depth, code, inp in prompts:
                 try:
                     pkv = transformers.DynamicCache()
-                    gen_b, _ = _greedy_generate_chunked(model, inp, 14, pkv, tok.eos_token_id)
-                    ok_b = code in tok.decode(gen_b, skip_special_tokens=True)
+                    with _bf16_memory_safe_prefill(model):
+                        gen_b, ms_b = _greedy_generate_chunked(model, inp, 14, pkv, tok.eos_token_id, chunk_size=2048)
+                    text_b = tok.decode(gen_b, skip_special_tokens=True)
+                    ok_b = code in text_b
                     hits_b += int(ok_b)
                     tested_b += 1
-                    b_details.append({"depth": depth, "ok": ok_b})
+                    ms_b_list.append(ms_b)
+                    b_details.append({
+                        "depth": depth,
+                        "passkey": code,
+                        "ok": ok_b,
+                        "ms_per_tok": round(ms_b, 2),
+                        "generated_text": text_b.strip(),
+                    })
                     del pkv
                 except torch.cuda.OutOfMemoryError:
-                    b_details.append({"depth": depth, "ok": None, "oom": True})
+                    b_details.append({"depth": depth, "passkey": code, "ok": None, "oom": True})
                 torch.cuda.empty_cache()
             len_entry["bf16"] = {
                 "acc": round(hits_b / tested_b, 4) if tested_b > 0 else None,
                 "hits": f"{hits_b}/{tested_b}" if tested_b > 0 else "OOM",
+                "avg_true_bits": 16.0,
+                "avg_ms_per_tok": round(sum(ms_b_list) / len(ms_b_list), 2) if ms_b_list else None,
                 "details": b_details,
             }
         else:
             len_entry["bf16"] = {"acc": None, "hits": "OOM/skipped", "details": []}
 
-        # B. GeoKV codecs (BM, BP, VQ_2B)
+        # B. GeoKV codecs (BM, BP, VQ, VQ_2B)
         for codec in codecs:
             cfg = GeoKVConfig(codec=codec, precond_mode="none")  # type: ignore[arg-type]
             hits = 0
@@ -492,7 +562,7 @@ def eval_niah(
                 actual_len = inp.shape[1]
                 with geokv_patched(model):
                     cache = GeoKVHFCache(cfg, num_layers=num_layers, expected_total_len=actual_len + 16)
-                    gen_ids, ms_tok = _greedy_generate_chunked(model, inp, 14, cache, tok.eos_token_id)
+                    gen_ids, ms_tok = _greedy_generate_chunked(model, inp, 14, cache, tok.eos_token_id, chunk_size=2048)
                     mb = cache.measure_allocated_memory()
                     text = tok.decode(gen_ids, skip_special_tokens=True)
                     ok = code in text
@@ -505,6 +575,7 @@ def eval_niah(
                         "ok": ok,
                         "true_bits": round(mb.true_bits_per_elem, 4),
                         "ms_per_tok": round(ms_tok, 2),
+                        "generated_text": text.strip(),
                     })
                     del cache
                 torch.cuda.empty_cache()
@@ -1089,7 +1160,7 @@ def main() -> None:
         load_kwargs["torch_dtype"] = torch.bfloat16
     model = transformers.AutoModelForCausalLM.from_pretrained(args.model, **load_kwargs).eval()
 
-    ds = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")
+    ds = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test", download_mode="reuse_cache_if_exists")
     wiki_text = "\n\n".join(x for x in ds["text"] if x.strip())
     wiki_ids = tok(wiki_text, return_tensors="pt").input_ids
 

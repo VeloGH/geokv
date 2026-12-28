@@ -1,6 +1,25 @@
 # GeoKV: Sub-3-Bit Geometric KV-Cache Compression & 2-Kernel Fused Triton Decode
 
-**GeoKV** is a sub-3-bit KV-cache compression algorithm and fused Split-KV Triton decode engine designed to strictly Pareto-beat PyTorch BF16 SDPA (native Flash / cuDNN GQA with `enable_gqa=True`) on **both** true total KV memory (counting every single allocated byte: payloads, scales, BF16 attention sinks, local unquantized tail, centering/preconditioner state, shared rotation matrix, codebooks, shared `DeviceScratchPool`, and metadata) and wall-clock long-context / batched decode latency.
+**GeoKV** is a sub-3-bit KV-cache compression algorithm and fused Split-KV Triton decode engine designed to strictly Pareto-beat PyTorch BF16 SDPA (native Flash / cuDNN GQA with `enable_gqa=True`) on **both** true total KV memory (counting every single allocated byte: payloads, scales, BF16 attention sinks, local unquantized tail, centering/preconditioner state, shared rotation matrix, codebooks, live scratch workspaces, and metadata) and wall-clock long-context / batched decode latency.
+
+## At a Glance: End-to-End Dense `GeoKV-BM` vs BF16 (`Qwen/Qwen2.5-3B-Instruct`, RTX 3060 12 GB)
+
+Single-session paired prefill + 512-token rollout on real WikiText-2 prompts ([prefill_crossover_qwen25_3b_rtx3060.json](benchmarks/results/prefill_crossover_qwen25_3b_rtx3060.json)). Replacing continuation-chunked prefill (`540` `dequantize_all_bf16()` calls reconstructing `9,720 MiB` of BF16 KV on `1×32K`) with single-pass dense layerwise prefill (`prefill_layerwise_dense`, `0` reconstructions, `0 MiB` host transfer with GPU-staged `H`) beats both stock `DynamicCache` and a preallocated fixed-capacity cuDNN BF16 cache starting at **`<= 32` generated tokens**, saves **`0.91–1.39 GiB`** peak VRAM (`6.0×` KV compression), and cuts paired KL divergence by **`2.7×–3.0×`** vs chunked GeoKV:
+
+| Shape & Method (`codec="bm"`, `chunk=2048`) | KV Storage (True b/e) | Peak VRAM | Paired Quality (`64t`: PPL / KL / Top-1) | TTFT | Wall `32t / 128t / 256t / 512t` | ITL `med / p95` (`512t`)* | First Win (`vs Prealloc / Dyn`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `1×32K` `BF16` *(prealloc cuDNN)* | `1,170.0 MiB` (`16.00 b`) | `7,547 MiB` | `15.552` / `0.0000` / `100.0%` | `26.35 s` | `27.79 / 32.66 / 38.09 / 48.29 s` | `39.8 / 62.9 ms` | `baseline` |
+| `1×32K` `BF16` *(stock DynamicCache)* | `1,170.0 MiB` (`16.00 b`) | `7,913 MiB` | `15.552` / `0.0000` / `100.0%` | `27.33 s` | `37.84 / 70.19 / 113.49 / 194.80 s` | `325.2 / 359.2 ms` | `baseline` |
+| `1×32K` `GeoKV-BM` *(chunked prefill)* | `194.0 MiB` (`2.65 b`) | `6,606 MiB` | `15.954 (+2.59%)` / `0.0565` / `87.5%` | `29.05 s` | `30.27 / 34.17 / 39.44 / 69.48 s` | `43.6 / 170.0 ms` | `none / 32t` |
+| **`1×32K` `GeoKV-BM` *(layerwise GPU)*** | **`194.0 MiB` (`2.65 b`)** | **`6,523 MiB`** | **`15.950 (+2.55%)` / `0.0186` / `92.2%`** | **`16.95 s`** | **`18.22 / 22.18 / 27.53 / 38.45 s`** | **`35.6 / 94.3 ms`** | **`32t / 32t`** |
+| `1×32K` `GeoKV-BM` *(layerwise CPU-H)* | `194.0 MiB` (`2.65 b`) | `6,403 MiB` | *(exact same prefill as GPU-H)* | `19.84 s` | `21.23 / 25.14 / 30.21 / 41.44 s` | `35.4 / 93.6 ms` | `32t / 32t` |
+| `4×8K` `BF16` *(prealloc cuDNN)* | `1,224.0 MiB` (`16.00 b`) | `7,437 MiB` | `2.699` / `0.0000` / `100.0%` | `14.25 s` | `18.15 / 30.66 / 45.77 / 74.97 s` | `110.0 / 194.4 ms` | `baseline` |
+| `4×8K` `BF16` *(stock DynamicCache)* | `1,223.9 MiB` (`16.00 b`) | `8,008 MiB` | `2.699` / `0.0000` / `100.0%` | `14.05 s` | `23.84 / 52.69 / 92.38 / 173.45 s` | `312.4 / 324.6 ms` | `baseline` |
+| `4×8K` `GeoKV-BM` *(chunked prefill)* | `207.5 MiB` (`2.71 b`) | `6,435 MiB` | `2.938 (+8.85%)` / `0.0322` / `92.2%` | `21.99 s` | `26.18 / 38.65 / 56.25 / 70.27 s` | `89.7 / 221.2 ms` | `512t / 128t` |
+| **`4×8K` `GeoKV-BM` *(layerwise GPU)*** | **`207.5 MiB` (`2.71 b`)** | **`6,528 MiB`** | **`2.890 (+7.05%)` / `0.0120` / `95.3%`** | **`13.08 s`** | **`16.99 / 28.72 / 45.35 / 77.44 s`†** | **`105.1 / 274.8 ms`** | **`32t / 32t`** |
+| `4×8K` `GeoKV-BM` *(layerwise CPU-H)* | `207.5 MiB` (`2.71 b`) | `6,408 MiB` | *(exact same prefill as GPU-H)* | `17.97 s` | `22.05 / 34.13 / 49.79 / 80.70 s` | `103.0 / 273.5 ms` | `none / 32t` |
+
+*\*Profiling breakdown (`1×32K`): `geokv_chunked` runs `540` `dequantize_all_bf16()` calls (`9,720.0 MiB`, `2.78 s` dequant + `1.63 s` quant + `15.68 s` expanded-head SDPA); `geokv_layerwise_gpu` runs `0` dequants (`0 MiB` host transfer, `6.82 s` native cuDNN GQA SDPA + `1.05 s` one-shot pack); `geokv_layerwise_cpuh` trades `-120 MiB` peak VRAM for `13,952 MiB` PCIe transfers (`2.73 s` on `1×32K`, `5.52 s` on `4×8K`). GeoKV's `p95` ITL reflects the 1-in-16 decode step that flushes `flush_block=16` tokens across all 36 layers. †On `4×8K`, `geokv_layerwise_gpu` beat preallocated BF16 at `32t`, `128t`, and `256t`, while transient Windows host CPU contention during the `4×8K` pass raised all modes' ITL and flush-step p95 so `512t` trailed preallocated BF16 by `+2.47 s` (in an idle-CPU `4×8K` run on the same commit, `geokv_layerwise_gpu` recorded `31.16 s` vs `32.53 s` at `512t`, `33.0 ms` vs `35.4 ms` median ITL). Preallocated BF16 was numerically verified against `DynamicCache` (`19/32` and `32/32` exact prefix tokens, zero NaNs, `18,396/18,396` cuDNN decode hits).*
 
 ## Key Algorithmic & Systems Innovations
 
@@ -22,9 +41,9 @@
    - **Kernel 1 (`@triton.autotune`, `L_BUCKET`-keyed, per-layer direct launch plan)**: Fuses optional `s_k` scaling and orthogonal/matrix Q-rotation directly into 4 lane-grouped BF16 register tiles (zero global `q_rot` roundtrip), then streams packed K & V through TensorCores with wave-quantization-optimal Split-KV.
    - **Kernel 2**: Fuses Split-KV LSE reduction (with masked empty-split loads preventing `0.0 * NaN` scratch leakage), $\langle q, \mu_K \rangle$, inverse output rotation, `s_v`/`mu_v`, exact BF16 attention over unified contiguous `[sinks | local]`, and exact $\sigma(\text{LSE}_q - \text{LSE}_u)$ combine into a single kernel.
    - Supports arbitrary GQA ratios (`G=1, 4, 6, 7, 8, ...`), arbitrary `head_dim % 8 == 0` (including non-power-of-2 `D=80, 96, 160, 192`), and left-padded / variable-length batched decoding with per-batch true attention sinks.
-5. **Drop-In HuggingFace `transformers.Cache` Adapter & Packed-GPU SOTA Baselines** (`geokv/hf_cache.py`, `geokv/hf_baselines.py`):
-   - Compatible with `transformers` **4.48** through **5.27+** (`ALL_ATTENTION_FUNCTIONS` was introduced in `transformers 4.48.0`; `GeoKVHFCache` implements `is_linear`, `is_croppable`, `is_dummy`, `batch_size`, `reset`, `reorder_cache`, `batch_select_indices`, and `batch_repeat_interleave` cleanly).
-   - Bounded-VRAM chunked prefill (`EFFICIENT_ATTENTION` + per-KV-head group fallback) without VRAM cliffs; decode (`q_len == 1`) dispatches directly to the 2-kernel fused Triton engine with zero BF16 KV materialization.
+5. **Drop-In HuggingFace `transformers.Cache` Adapter, Single-Pass Dense Layerwise Prefill & Packed-GPU Baselines** (`geokv/hf_cache.py`, `geokv/layerwise_prefill.py`, `geokv/hf_baselines.py`):
+   - Compatible with `transformers` **4.48** through **5.27+** (`ALL_ATTENTION_FUNCTIONS` was introduced in `transformers 4.48.0`; `GeoKVHFCache` implements `is_linear`, `is_croppable`, `is_dummy`, `batch_size`, `reset`, `reorder_cache`, `batch_select_indices`, and `batch_repeat_interleave` cleanly, honors per-layer `sliding_window` masks, and isolates per-stream/per-graph CUDA scratch workspaces).
+   - Provides both standard drop-in `model.generate()` chunked prefill AND `prefill_layerwise_dense()` for long prompts (keeping 1 layer of BF16 K/V live, running native GQA Flash/cuDNN causal SDPA, and packing each layer once with zero `dequantize_all_bf16()` reconstruction); decode (`q_len == 1`) dispatches directly to the 2-kernel fused Triton engine.
 
 ---
 
@@ -34,6 +53,7 @@
 import torch, transformers
 from geokv import GeoKVConfig
 from geokv.hf_cache import GeoKVHFCache, geokv_patched
+from geokv.layerwise_prefill import prefill_layerwise_dense
 
 model_id = "Qwen/Qwen2.5-7B-Instruct"
 tok = transformers.AutoTokenizer.from_pretrained(model_id)
@@ -41,6 +61,7 @@ model = transformers.AutoModelForCausalLM.from_pretrained(
     model_id, dtype=torch.bfloat16, device_map="cuda"
 ).eval()
 
+# Option A: Drop-in HuggingFace model.generate()
 # codec="bm" for peak decode throughput; codec="bp" / "vq" for peak accuracy
 cfg = GeoKVConfig(codec="bm", precond_mode="none")  # 2.625 b/e asymptotic (< 3.0 b/e from 4K+)
 with geokv_patched(model), torch.no_grad():
@@ -49,6 +70,10 @@ with geokv_patched(model), torch.no_grad():
     out_ids = model.generate(**inputs, max_new_tokens=64, do_sample=False, past_key_values=cache)
     mb = cache.measure_allocated_memory()
     print(f"True KV memory: {mb.true_bits_per_elem:.3f} b/e ({mb.compression_ratio_vs_bf16:.2f}x vs BF16)")
+
+# Option B: Zero-reconstruction single-pass layerwise prefill for long prompts (16K-64K+)
+cache_lw = GeoKVHFCache(cfg, num_layers=model.config.num_hidden_layers, expected_total_len=33280)
+last_logits, prefill_stats = prefill_layerwise_dense(model, inputs["input_ids"], cache_lw, expected_gen_tokens=512)
 ```
 
 ---
@@ -211,7 +236,20 @@ Measured across all 21 shapes (`L = 8K–128K`, `B = 1–16`) against PyTorch's 
 | `PolarQuant+SL` *(uncentered paper)* | `2.79 / —` | `1982.50` (`+20429%`) | `11.3%` | `—` | `—` | `—` | `—` | `—` |
 | `QJL+SL` *(uncentered paper)* | `2.86 / —` | `3485.47` (`+35993%`) | `4.6%` | `—` | `—` | `—` | `—` | `—` |
 
-#### `Qwen2.5-3B-Instruct` Long-Context NIAH (5 depths each)
+#### Paired `GeoKV-VQ` vs `GeoKV-BM` vs `BF16` Long-Context NIAH (`16K` & `32K`, Cross-Architecture)
+
+Paired 5-depth (`5%–95%`) retrieval across both QKV-biased (`Qwen/Qwen2.5-3B-Instruct`, [niah_vq_vs_bm_qwen25_3b_rtx3060.json](benchmarks/results/niah_vq_vs_bm_qwen25_3b_rtx3060.json)) and non-biased (`unsloth/Llama-3.2-3B-Instruct`, [niah_vq_vs_bm_llama32_3b_rtx3060.json](benchmarks/results/niah_vq_vs_bm_llama32_3b_rtx3060.json)) models. All three methods achieve **`20/20` (`100%`)** exact passkey retrieval across both models and context lengths at `2.66–2.69` true bits/elem (key centering vs value-only centering is additionally guarded permanently in `tests/test_review_regressions.py::test_key_centering_vs_value_centering_regression`):
+
+| Model & Context | `BF16-Exact` (Hits / Bits / Med Decode) | **`GeoKV-BM`** (Hits / Bits / Warm Med*) | **`GeoKV-VQ`** (Hits / Bits / Warm Med*) |
+|---|---:|---:|---:|
+| `Qwen2.5-3B-Instruct` `16,384` | `5/5` / `16.00 b` / `182.5 ms` | **`5/5`** / `2.694 b` / **`56.8 ms`** | **`5/5`** / `2.694 b` / **`74.9 ms`** |
+| `Qwen2.5-3B-Instruct` `32,768` | `5/5` / `16.00 b` / `319.2 ms` | **`5/5`** / `2.662 b` / **`54.5 ms`** | **`5/5`** / `2.663 b` / **`45.8 ms`** |
+| `Llama-3.2-3B-Instruct` `16,384` | `5/5` / `16.00 b` / `219.1 ms` | **`5/5`** / `2.689 b` / **`50.8 ms`** | **`5/5`** / `2.689 b` / **`60.7 ms`** |
+| `Llama-3.2-3B-Instruct` `32,768` | `5/5` / `16.00 b` / `10,276 ms`† | **`5/5`** / `2.657 b` / **`49.4 ms`** | **`5/5`** / `2.657 b` / **`52.3 ms`** |
+
+*\*Warm median excludes the depth-0 first-run Triton JIT compile (`avg_ms_per_tok` including depth-0 cold compile is recorded in the saved JSON receipts alongside exact per-depth generated strings). †At `Llama-3.2-3B 32K`, `BF16` KV (`3.50 GiB`) + weights (`5.98 GiB`) pushes near the 12 GB RTX 3060 WDDM ceiling during stock `DynamicCache` decode.*
+
+#### `Qwen2.5-3B-Instruct` Multi-Codec NIAH (`4K–32K`, 5 depths each)
 
 | Context Length | `BF16-Exact` | `GeoKV-BM` (`2.66–2.90 b/e`) | **`GeoKV-BP` (`2.66–2.90 b/e`)** | **`GeoKV-VQ_2B` (`2.16–2.39 b/e`, `7.4×`)** |
 |---:|---:|---:|---:|---:|
@@ -290,20 +328,44 @@ Evaluated across **`20,367,360` real `(query, block)` pairs** extracted from `Qw
 
 *†Total per-query physical NVMe reads sum BOTH `blocks.gblk` payload reads AND `index.box` streaming scan reads from the saved archive counters (`gblk_archive_io + box_archive_io`). In `gpu` mode, the `.box` index is preloaded once during `load_session()` (reported separately in `session_open_io`), leaving `0.0 MiB` query-time `.box` reads.*
 
-*\*Honest limitation note on `Qwen2.5-1.5B / 3B` at 64K (`YaRN 2.0`): Unlike native-128K `Llama-3.2-3B` (`H_kv=8, G=3`), `Qwen2.5-1.5B` already degrades to `6/10 (60.0%)` in lossless `BF16-Exact` with YaRN 2.0 (matched `6/10` by dense `GeoKV-BM`, while `Qwen2.5-3B` dense `GeoKV-BM` hits `8/10`). Under `2.3%` sparse Tier-2 retrieval, Qwen2.5 combines high GQA sharing (`H_kv=2, G=6..8` sharing one cold pool), single-digit 6-token numeric codes, and post-RoPE rotation of its giant QKV bias (`||b_K|| ≈ 878`, causing `7.1×` Layer-0 `s_c` drift from `0K` to `62K` under prefix-frozen `mu_K`). Isolated fresh-process `load_session()` RSS includes `~146 MiB` one-time CUDA context/DLL initialization that stays constant across `close()` (`153.5 -> 147.3 MiB` in `gpu`, `146.4 -> 146.4 MiB` in `nvme_stream`, i.e., `0–6 MiB` retained cache RAM).*
+  - **Apples-to-Apples `Qwen2.5-3B` 64K 6-Way Oracle Diagnostic ([geokv_l4_oracle_diag_qwen25_3b_64k_rtx3060.json](benchmarks/results/geokv_l4_oracle_diag_qwen25_3b_64k_rtx3060.json)):**
+    To separate YaRN horizon degradation from `gpu` vs `nvme_stream` index divergence and cold-block selection misses, we evaluated **identical** 65,536-token documents, 30 planted facts, 10 queried depths (`5%–90%`), and `2048+1536` active token budgets across all six conditions (including oracle forced inclusion that swaps 1–2 lowest-priority selected blocks per layer for the ground-truth answer block(s) using the real runtime selector):
+
+| Condition (`Qwen2.5-3B` 64K, YaRN 2.0, identical 10 facts) | Recall | Raw Target Inclusion (Layers) | Avg Peak Target Attn Mass | Takeaway |
+|---|---:|---:|---:|---|
+| `BF16-Exact` *(lossless DynamicCache)* | **`6/10` (`60.0%`)** | `—` | `—` | **Model/YaRN ceiling** (`4/10` misses occur in lossless BF16) |
+| `Dense GeoKV-BM` (`380.8 MiB`, `2.64 b/e`) | **`6/10` (`60.0%`)** | `—` | `—` | **Zero dense compression loss** vs lossless BF16 |
+| `GeoKV-L4 (gpu index)` | `3/10` (`30.0%`) | `45.6%` (`16.4/36`) | `0.840` | Misses 3 BF16-answerable facts (`DELTA-13`, `JASPER-19`, `TITAN-29`) |
+| `GeoKV-L4 (nvme_stream index)` | `3/10` (`30.0%`) | `45.6%` (`16.4/36`) | `0.840` | **`100.0%` exact ordered block-ID parity** across all `720/720` `(q, L, h)` pairs (`Jaccard = 1.0`) |
+| `GeoKV-L4 + Oracle Swap-1` *(1 primary code block)* | **`5/10` (`50.0%`)** | `68.6%` *(with EAGP)* | `0.974` | Recovers `DELTA-13` and `JASPER-19` |
+| `GeoKV-L4 + Oracle Code-Span` *(1–2 code blocks)* | **`6/10` (`60.0%`)** | `68.3%` *(with EAGP)* | `0.974` | Recovers `TITAN-29` too — **100% of `BF16-Exact` ceiling** |
+
+*\*Diagnosis: (1) `4/10` misses (`GRANITE-16`, `MERCURY-22`, `QUARTZ-26`, `ZEPHYR-35`) are `Qwen2.5-3B + YaRN 2.0` horizon failures present even in lossless `BF16-Exact` and under oracle inclusion (`0.970–0.998` peak attention mass); (2) `0/10` misses come from `gpu` vs `nvme_stream` index divergence (bit-identical `720/720` selections; the earlier `3/10` vs `2/6` appearance in `bench_l4_e2e.py` came from running 6 different queries in `nvme_stream`, now fixed so both residencies run identical query sets); (3) the remaining `3/10` gap is cold-block selection under Qwen2.5's `H_kv=2, G=8` pool sharing and post-RoPE rotation of its giant QKV bias (`||b_K|| ≈ 878`, `7.1×` Layer-0 `s_c` drift under prefix-frozen `mu_K`). Disk-backed `GeoKV-L4` remains strictly opt-in (best suited to native long-context models like `Llama-3.2-3B` at `9/10`), and isolated fresh-process `load_session()` retains only `0–6 MiB` of cache Host RAM beyond one-time `~146 MiB` CUDA context init.*
 
 ---
 
 ## Reproducibility & Benchmark Commands
 
 ```bash
-# 1. Full local CPU + GPU + SOTA baseline + GeoKV-L4 + HuggingFace test suite (1,305 tests)
+# 1. Full local CPU + GPU + SOTA baseline + GeoKV-L4 + HuggingFace test suite (1,310 tests)
 pytest -q
 
 # 2. Standalone fused Triton decode vs fastest PyTorch BF16 SDPA benchmark (all 4 codecs, 21 shapes)
 python benchmarks/bench_kernels.py --out benchmarks/results/kernel_bench.json
 
-# 3. Real pretrained LLM evaluation (WikiText-2 PPL, NIAH 4K-32K, Multi-Needle, CoT, E2E model.generate())
+# 3. Dense layerwise prefill vs chunked GeoKV vs BF16 crossover (32/128/256/512 generated tokens)
+python benchmarks/bench_prefill_crossover.py --model Qwen/Qwen2.5-3B-Instruct \
+  --shapes 1x32768,4x8192 --horizons 32,128,256,512 --out benchmarks/results/prefill_crossover_qwen25_3b_rtx3060.json
+
+# 4. Paired GeoKV-VQ vs GeoKV-BM vs BF16 16K/32K retrieval (Qwen + Llama)
+python benchmarks/eval_real_llm.py --model Qwen/Qwen2.5-3B-Instruct \
+  --sections niah --no-baselines --niah-codecs bm,vq --niah-lengths 16384,32768 \
+  --out benchmarks/results/niah_vq_vs_bm_qwen25_3b_rtx3060.json
+python benchmarks/eval_real_llm.py --model unsloth/Llama-3.2-3B-Instruct \
+  --sections niah --no-baselines --niah-codecs bm,vq --niah-lengths 16384,32768 \
+  --out benchmarks/results/niah_vq_vs_bm_llama32_3b_rtx3060.json
+
+# 5. Real pretrained 7B/8B evaluation (WikiText-2 PPL, NIAH 4K-32K, Multi-Needle, CoT, E2E model.generate())
 python benchmarks/eval_real_llm.py --model Qwen/Qwen2.5-7B-Instruct \
   --niah-lengths 4096,16384,32768 --e2e-configs 1x4096,1x16384,1x32768,4x8192,8x4096,8x16384 \
   --e2e-gen-tokens 32 --resume --out benchmarks/results/llm_eval_qwen25_7b_l4.json
@@ -312,17 +374,19 @@ python benchmarks/eval_real_llm.py --model NousResearch/Meta-Llama-3.1-8B-Instru
   --niah-lengths 4096,16384,32768 --e2e-configs 1x4096,1x16384,1x32768,4x8192,8x4096 \
   --e2e-gen-tokens 32 --resume --out benchmarks/results/llm_eval_llama31_8b_l4.json
 
-# 4. GeoKV-L4 indexing math proof, kernel/NVMe Direct-I/O bench, and 64K cold-session E2E bench
+# 6. GeoKV-L4 indexing math proof, kernel/NVMe Direct-I/O bench, 64K E2E, and 6-way oracle diagnostic
 python benchmarks/bench_dcbox_real_llm.py --out benchmarks/results/dcbox_real_llm_proof.json
 python benchmarks/bench_l4_kernels.py --out benchmarks/results/l4_kernel_bench_rtx3060.json
 python benchmarks/bench_l4_e2e.py --model unsloth/Llama-3.2-3B-Instruct --lengths 65536 \
   --out benchmarks/results/geokv_l4_llama32_3b_rtx3060.json
+python benchmarks/bench_l4_oracle_diag.py --model Qwen/Qwen2.5-3B-Instruct --context-len 65536 \
+  --n-facts 30 --n-query-facts 10 --out benchmarks/results/geokv_l4_oracle_diag_qwen25_3b_64k_rtx3060.json
 
-# 5. All-in-one cloud GPU runner (auto-adapts chunk sizes & VRAM guards for A100 40/80GB, L4 24GB, or G4)
+# 7. All-in-one cloud GPU runner (auto-adapts chunk sizes & VRAM guards for A100 40/80GB, L4 24GB, or G4)
 COLAB_MODEL=Qwen/Qwen2.5-7B-Instruct python benchmarks/colab_run_gpu_suite.py
 ```
 
-*Saved receipt inventory (`benchmarks/results/`): Cloud NVIDIA L4 (`kernel_bench_l4.json`, `llm_eval_qwen25_7b_l4.json`, `llm_eval_llama31_8b_l4.json` collected via `colab-mcp`), local RTX 3060 `GeoKV v1` (`kernel_bench_rtx3060.json`, `llm_eval_qwen25_15b_rtx3060.json`, `llm_eval_qwen25_3b_rtx3060.json`), and local RTX 3060 `GeoKV-L4` (`dcbox_real_llm_proof.json`, `l4_kernel_bench_rtx3060.json`, `geokv_l4_llama32_3b_rtx3060.json`, `geokv_l4_qwen25_3b_rtx3060.json`, `geokv_l4_qwen25_15b_rtx3060.json`).*
+*Saved receipt inventory (`benchmarks/results/`): Cloud NVIDIA L4 (`kernel_bench_l4.json`, `llm_eval_qwen25_7b_l4.json`, `llm_eval_llama31_8b_l4.json` collected via `colab-mcp`), local RTX 3060 `GeoKV v1` & dense layerwise prefill (`kernel_bench_rtx3060.json`, `prefill_crossover_qwen25_3b_rtx3060.json`, `niah_vq_vs_bm_qwen25_3b_rtx3060.json`, `niah_vq_vs_bm_llama32_3b_rtx3060.json`, `llm_eval_qwen25_15b_rtx3060.json`, `llm_eval_qwen25_3b_rtx3060.json`), and local RTX 3060 `GeoKV-L4` (`dcbox_real_llm_proof.json`, `l4_kernel_bench_rtx3060.json`, `geokv_l4_llama32_3b_rtx3060.json`, `geokv_l4_qwen25_3b_rtx3060.json`, `geokv_l4_qwen25_15b_rtx3060.json`, `geokv_l4_oracle_diag_qwen25_3b_64k_rtx3060.json`).*
 
 ## Acknowledgments & References
 
