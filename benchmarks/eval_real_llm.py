@@ -44,6 +44,72 @@ from geokv.hf_cache import GeoKVHFCache, geokv_patched
 
 
 # ---------------------------------------------------------------------------
+# Strict Final-Answer Scoring Helpers (CoT & Multi-Needle)
+# ---------------------------------------------------------------------------
+
+_NUM_TOKEN_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
+_BOXED_RE = re.compile(r"\\boxed\{([^{}]+)\}")
+_HASH_ANS_RE = re.compile(r"####\s*\$?\s*(-?\d[\d,]*(?:\.\d+)?)")
+_EXPLICIT_FINAL_RE = re.compile(
+    r"(?:final\s+answer|final|the\s+(?:final\s+)?answer|answer)\s*(?:is|=|:)\s*\$?\s*(-?\d[\d,]*(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+
+
+def _parse_int_token(raw: str) -> Optional[int]:
+    cleaned = raw.strip().replace(",", "")
+    if not cleaned:
+        return None
+    if "." in cleaned:
+        int_part, frac_part = cleaned.split(".", 1)
+        if not frac_part or set(frac_part) - {"0"}:
+            return None
+        cleaned = int_part
+    try:
+        return int(cleaned)
+    except ValueError:
+        return None
+
+
+def extract_final_integer_answer(text: str) -> Optional[int]:
+    """Extract ONLY the final integer conclusion from a generated CoT / Multi-Needle response.
+
+    Never matches intermediate reasoning numbers when the final stated conclusion differs.
+    """
+    if not text or not text.strip():
+        return None
+
+    boxed_matches = _BOXED_RE.findall(text)
+    if boxed_matches:
+        nums = _NUM_TOKEN_RE.findall(boxed_matches[-1])
+        if nums:
+            return _parse_int_token(nums[-1])
+
+    hash_matches = _HASH_ANS_RE.findall(text)
+    if hash_matches:
+        return _parse_int_token(hash_matches[-1])
+
+    explicit_matches = _EXPLICIT_FINAL_RE.findall(text)
+    if explicit_matches:
+        return _parse_int_token(explicit_matches[-1])
+
+    for line in reversed(text.splitlines()):
+        s = line.strip()
+        if not s:
+            continue
+        nums = _NUM_TOKEN_RE.findall(s)
+        if nums:
+            return _parse_int_token(nums[-1])
+    return None
+
+
+def score_cot_answer(text: str, expected: int) -> Tuple[bool, Optional[int]]:
+    """Score a generated response strictly against its parsed final integer answer."""
+    parsed = extract_final_integer_answer(text)
+    return (parsed is not None and parsed == int(expected)), parsed
+
+
+# ---------------------------------------------------------------------------
 # Helpers: Chunked Prefill, Greedy Decode, and Real `model.generate()` Timer
 # ---------------------------------------------------------------------------
 
@@ -561,31 +627,42 @@ def eval_reasoning_and_multineedle(
     def _run_suite_method(kind: str, label: str, cfg: Any) -> Dict[str, Any]:
         mn_ok = 0
         mn_bits: List[float] = []
-        for inp, ans in mn_prompts:
+        mn_details: List[Dict[str, Any]] = []
+        for idx, (inp, ans) in enumerate(mn_prompts):
             if kind == "bf16":
                 pkv = transformers.DynamicCache()
                 g_ids, _ = _greedy_generate_chunked(model, inp, 96, pkv, tok.eos_token_id)
-                mn_ok += int(str(ans) in tok.decode(g_ids, skip_special_tokens=True))
+                txt = tok.decode(g_ids, skip_special_tokens=True)
                 mn_bits.append(16.0)
                 del pkv
             elif kind == "geokv":
                 with geokv_patched(model):
                     c = GeoKVHFCache(cfg, num_layers=num_layers, expected_total_len=inp.shape[1] + 96)
                     g_ids, _ = _greedy_generate_chunked(model, inp, 96, c, tok.eos_token_id)
-                    mn_ok += int(str(ans) in tok.decode(g_ids, skip_special_tokens=True))
+                    txt = tok.decode(g_ids, skip_special_tokens=True)
                     mn_bits.append(c.measure_allocated_memory().true_bits_per_elem)
                     del c
             else:
                 with baseline_patched(model):
                     c = BaselineHFCache(cfg, num_layers=num_layers)
                     g_ids, _ = _greedy_generate_chunked(model, inp, 96, c, tok.eos_token_id)
-                    mn_ok += int(str(ans) in tok.decode(g_ids, skip_special_tokens=True))
+                    txt = tok.decode(g_ids, skip_special_tokens=True)
                     mn_bits.append(c.measure_allocated_memory().true_bits_per_elem)
                     del c
+            ok, parsed = score_cot_answer(txt, ans)
+            mn_ok += int(ok)
+            mn_details.append({
+                "idx": idx,
+                "expected": ans,
+                "parsed_answer": parsed,
+                "ok": ok,
+                "generated_text": txt,
+            })
             torch.cuda.empty_cache()
 
         cot_ok = 0
-        for inp, expected in cot_prompts:
+        cot_details: List[Dict[str, Any]] = []
+        for idx, (inp, expected) in enumerate(cot_prompts):
             if kind == "bf16":
                 pkv = transformers.DynamicCache()
                 g_ids, _ = _greedy_generate_chunked(model, inp, 192, pkv, tok.eos_token_id)
@@ -603,8 +680,15 @@ def eval_reasoning_and_multineedle(
                     g_ids, _ = _greedy_generate_chunked(model, inp, 192, c, tok.eos_token_id)
                     txt = tok.decode(g_ids, skip_special_tokens=True)
                     del c
-            nums = re.findall(r"-?\d+", txt.replace(",", ""))
-            cot_ok += int(str(expected) in nums[-4:] if nums else False)
+            ok, parsed = score_cot_answer(txt, expected)
+            cot_ok += int(ok)
+            cot_details.append({
+                "idx": idx,
+                "expected": expected,
+                "parsed_answer": parsed,
+                "ok": ok,
+                "generated_text": txt,
+            })
             torch.cuda.empty_cache()
 
         res = {
@@ -613,6 +697,9 @@ def eval_reasoning_and_multineedle(
             "cot_hits": f"{cot_ok}/{len(cot_prompts)}",
             "cot_acc": round(cot_ok / len(cot_prompts), 4),
             "avg_true_bits_5k": round(sum(mn_bits) / len(mn_bits), 4),
+            "scoring_mode": "final_answer_only",
+            "multineedle_details": mn_details,
+            "cot_details": cot_details,
         }
         print(
             f"[Multi-Needle & CoT] {label:18s}: MN={res['multineedle_hits']} | CoT={res['cot_hits']} | bits={res['avg_true_bits_5k']:.3f}",
@@ -858,6 +945,7 @@ def eval_e2e_generate(
                 ("PolarQuant+CSL", BaselineConfig(method="polarquant", sink_size=4, local_window=32, flush_block=16, center=True)),
             ]:
                 rb = _run_generate_case(inp, use_chunked, "baseline", bcfg=bcfg)
+                rb["implementation"] = "local_pytorch_dequant_sdpa"
                 if not rb.get("oom") and not bf16_res.get("oom"):
                     rb["decode_speedup_vs_bf16"] = round(bf16_res["decode_ms_per_step"] / rb["decode_ms_per_step"], 3)
                     rb["peak_vram_saved_mb"] = round(bf16_res["peak_vram_mb"] - rb["peak_vram_mb"], 1)

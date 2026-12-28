@@ -527,6 +527,11 @@ def bench_ultra_long_niah_and_multifact(
             load_times: List[float] = []
             ttft_times: List[float] = []
             decode_tps_list: List[float] = []
+            phys_read_mibs: List[float] = []
+            gblk_phys_read_mibs: List[float] = []
+            box_phys_read_mibs: List[float] = []
+            open_phys_read_mibs: List[float] = []
+            sample_open_io: Optional[Dict[str, Any]] = None
             last_tel: Dict[str, Any] = {}
             model_generate_e2e_receipt: Optional[Dict[str, Any]] = None
 
@@ -573,6 +578,11 @@ def bench_ultra_long_niah_and_multifact(
                     sess_dir, device="cuda", index_residency=res_mode, direct_io=True, read_only=True
                 )
                 load_times.append(load_info["load_time_ms"])
+                open_io = load_info.get("session_open_io") or {}
+                open_phys_mib = round(open_io.get("total_physical_bytes_read", 0) / (1024 * 1024), 3)
+                open_phys_read_mibs.append(open_phys_mib)
+                if sample_open_io is None:
+                    sample_open_io = open_io
                 if qi_num == 0:
                     rss_after_load_mb = proc.memory_info().rss / (1024 * 1024)
 
@@ -609,6 +619,13 @@ def bench_ultra_long_niah_and_multifact(
                 last_tel = tel
                 peak_dec_vram_mib = torch.cuda.max_memory_allocated(device) / (1024 * 1024)
                 resumed.assert_all_disjoint_invariants()
+                dtel = tel["decode_telemetry"]
+                q_gblk_phys_mib = round(dtel["gblk_physical_nvme_bytes_read"] / (1024 * 1024), 3)
+                q_box_phys_mib = round(dtel["box_physical_nvme_bytes_read"] / (1024 * 1024), 3)
+                q_tot_phys_mib = round(dtel["physical_nvme_bytes_read"] / (1024 * 1024), 3)
+                gblk_phys_read_mibs.append(q_gblk_phys_mib)
+                box_phys_read_mibs.append(q_box_phys_mib)
+                phys_read_mibs.append(q_tot_phys_mib)
                 per_fact_logs.append({
                     "fact": name,
                     "expected": code,
@@ -617,15 +634,20 @@ def bench_ultra_long_niah_and_multifact(
                     "hit": ok,
                     "output_preview": ans[:56],
                     "load_ms": load_info["load_time_ms"],
+                    "session_open_physical_nvme_read_mib": open_phys_mib,
                     "ttft_ms": round(ttft_ms, 2),
                     "decode_tok_per_s": round(gen_steps / max(t_d, 1e-6), 2),
                     "peak_decode_vram_mib": round(peak_dec_vram_mib, 1),
-                    "scan_calls": tel["decode_telemetry"]["scan_calls"],
-                    "refresh_io_calls": tel["decode_telemetry"]["refresh_io_calls"],
-                    "adaptive_skips": tel["decode_telemetry"]["adaptive_skips"],
-                    "logical_nvme_read_mib": round(tel["decode_telemetry"]["logical_nvme_bytes_read"] / (1024 * 1024), 3),
-                    "physical_nvme_read_mib": round(tel["decode_telemetry"]["physical_nvme_bytes_read"] / (1024 * 1024), 3),
-                    "h2d_mib": round(tel["decode_telemetry"]["h2d_bytes"] / (1024 * 1024), 3),
+                    "scan_calls": dtel["scan_calls"],
+                    "refresh_io_calls": dtel["refresh_io_calls"],
+                    "adaptive_skips": dtel["adaptive_skips"],
+                    "gblk_logical_nvme_read_mib": round(dtel["gblk_logical_nvme_bytes_read"] / (1024 * 1024), 3),
+                    "gblk_physical_nvme_read_mib": q_gblk_phys_mib,
+                    "box_logical_nvme_read_mib": round(dtel["box_logical_nvme_bytes_read"] / (1024 * 1024), 3),
+                    "box_physical_nvme_read_mib": q_box_phys_mib,
+                    "logical_nvme_read_mib": round(dtel["logical_nvme_bytes_read"] / (1024 * 1024), 3),
+                    "physical_nvme_read_mib": q_tot_phys_mib,
+                    "h2d_mib": round(dtel["h2d_bytes"] / (1024 * 1024), 3),
                 })
                 resumed.close(cleanup_temp=False)
                 del resumed
@@ -673,8 +695,19 @@ def bench_ultra_long_niah_and_multifact(
                 "total_queries": len(active_q_indices),
                 "accuracy_pct": round(100.0 * hits / max(len(active_q_indices), 1), 2),
                 "median_load_ms": round(float(np.median(load_times)), 2),
+                "p95_load_ms": round(float(np.percentile(load_times, 95)), 2),
                 "median_ttft_ms": round(float(np.median(ttft_times)), 2),
+                "p95_ttft_ms": round(float(np.percentile(ttft_times, 95)), 2),
                 "median_decode_tok_per_s": round(float(np.median(decode_tps_list)), 2),
+                "p95_decode_tok_per_s": round(float(np.percentile(decode_tps_list, 95)), 2),
+                "median_physical_nvme_read_mib": round(float(np.median(phys_read_mibs)), 3),
+                "p95_physical_nvme_read_mib": round(float(np.percentile(phys_read_mibs, 95)), 3),
+                "median_gblk_physical_nvme_read_mib": round(float(np.median(gblk_phys_read_mibs)), 3),
+                "p95_gblk_physical_nvme_read_mib": round(float(np.percentile(gblk_phys_read_mibs, 95)), 3),
+                "median_box_physical_nvme_read_mib": round(float(np.median(box_phys_read_mibs)), 3),
+                "p95_box_physical_nvme_read_mib": round(float(np.percentile(box_phys_read_mibs, 95)), 3),
+                "median_session_open_physical_nvme_read_mib": round(float(np.median(open_phys_read_mibs)), 3),
+                "session_open_io": sample_open_io,
                 "gpu_kv_mib": last_tel["gpu_bytes"]["total_mib"],
                 "gpu_compression_vs_bf16": last_tel["gpu_bytes"]["compression_vs_bf16"],
                 "host_pinned_mib": last_tel["host_bytes"]["pinned_mib"],

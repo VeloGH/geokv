@@ -143,7 +143,7 @@ Unlike consumer Windows WDDM runs, PyTorch `2.14.1+cu130` on Linux L4 executes B
 
 **Important prefill vs. decode-length tradeoff (`wall_generate_s` at 32 output tokens):** All 10 matched L4 cases take **longer total wall time** (`wall_generate_s` = chunked prefill + 32 generated tokens) under `GeoKV-BM` than under `BF16` (see column below). In the HuggingFace `GeoKVHFCache` adapter, continuation chunks during chunked prefill transiently call `dequantize_all_bf16()`, adding prefill overhead that is not yet amortized over only 32 generated tokens. At `Llama-3.1-8B 1×32K`, `GeoKV-BM` cuts decode step time from `116.52 ms` to `72.66 ms` (`-43.86 ms/step`, `6.02×` smaller KV) while full 32-token wall time is `35.42 s` vs `26.82 s` (`+32.1%`), implying a linear single-request crossover around `~228` generated tokens (or immediate wins when prefill is amortized across multi-turn decode or higher request concurrency):
 
-| Model & Shape (`gen=32`) | `BF16-Exact` (decode tok/s / Peak / KV) | **`GeoKV-BM`** (decode tok/s / Speedup / Peak / KV) | `Wall 32-tok` (`BF16` / `BM`) | **`GeoKV-BP`** (tok/s) | **`GeoKV-VQ_2B`** (tok/s / KV) | Packed-GPU Baselines (decode tok/s) |
+| Model & Shape (`gen=32`) | `BF16-Exact` (decode tok/s / Peak / KV) | **`GeoKV-BM`** (decode tok/s / Speedup / Peak / KV) | `Wall 32-tok` (`BF16` / `BM`) | **`GeoKV-BP`** (tok/s) | **`GeoKV-VQ_2B`** (tok/s / KV) | Local PyTorch Dequant+SDPA Baselines† (decode tok/s) |
 |---|---:|---:|---:|---:|---:|---:|
 | `Qwen2.5-7B` `B=1, L=4K` | `16.28` / `14.69 GiB` / `226 MiB` | **`15.30`** (`0.94×`) / `14.51 GiB` / `40 MiB` (`2.86 b`) | `3.16s / 3.42s` | `15.26` (`0.94×`) | `15.34` (`33 MiB`, `2.35 b`) | `KIVI-4b 12.65`, `QJL 8.52`, `Polar 5.65` |
 | `Qwen2.5-7B` `B=1, L=16K` | `14.72` / `15.50 GiB` / `898 MiB` | **`15.21`** (**1.03×**) / `14.82 GiB` / `151 MiB` (`2.69 b`) | `8.92s / 13.28s` | `15.09` (`1.02×`) | `15.14` (`123 MiB`, `2.19 b`) | `KIVI-4b 6.33`, `QJL 4.33`, `Polar 2.17` |
@@ -157,7 +157,7 @@ Unlike consumer Windows WDDM runs, PyTorch `2.14.1+cu130` on Linux L4 executes B
 | **`Llama-3.1-8B` `B=4, L=8K`** | `33.50` / `19.60 GiB` / `4112 MiB` | **`52.88`** (**1.58×**) / `16.13 GiB` / `705 MiB` (`2.74 b`) | `17.96s / 23.10s` | `52.14` (`1.56×`) | `52.05` (`576 MiB`, `2.24 b`) | `KIVI-4b 13.88`, `QJL 6.71`, `Polar 6.82` |
 | **`Llama-3.1-8B` `B=8, L=4K`** | `66.58` / `19.56 GiB` / `4128 MiB` | **`104.72`** (**1.57×**) / `16.41 GiB` / `735 MiB` (`2.85 b`) | `16.79s / 19.86s` | `104.34` (`1.57×`) | `103.42` (`605 MiB`, `2.35 b`) | `KIVI-4b 25.85`, `QJL 12.49`, `Polar 11.92` |
 
-*\*`Qwen2.5-7B B=8, L=16K` BF16 was skipped proactively by `eval_real_llm.py`'s 65% free-VRAM safety guard (`est KV = 7,182 MiB` on top of `14.54 GiB` weights on 22.03 GiB L4) rather than crashing with an observed CUDA OOM.*
+*\*`Qwen2.5-7B B=8, L=16K` BF16 was skipped proactively by `eval_real_llm.py`'s 65% free-VRAM safety guard (`est KV = 7,182 MiB` on top of `14.54 GiB` weights on 22.03 GiB L4) rather than crashing with an observed CUDA OOM. †`KIVI-4b`, `QJL`, and `Polar` speeds are measured using this repository's local PyTorch packed-GPU dequantize-then-SDPA baseline implementation (`geokv/hf_baselines.py`), not external custom CUDA/Triton kernels from those papers.*
 
 ---
 
@@ -165,27 +165,27 @@ Unlike consumer Windows WDDM runs, PyTorch `2.14.1+cu130` on Linux L4 executes B
 
 ### 1. Standalone Fused Triton Decode vs Fastest PyTorch BF16 SDPA (`benchmarks/results/kernel_bench_rtx3060.json`)
 
-Measured across all 21 shapes (`L = 8K–128K`, `B = 1–16`) against PyTorch's strictly fastest native BF16 SDPA backend (`SDPBackend.CUDNN_ATTENTION`, `enable_gqa=True`). **All 4 codecs (`BM`, `BP`, `VQ`, `VQ_2B`) strictly beat BF16 cuDNN SDPA on all 21 shapes in pure GPU (CGraph) execution and at `L >= 32K` / batched in WDDM eager mode:**
+Measured across all 21 shapes (`L = 8K–128K`, `B = 1–16`) against PyTorch's strictly fastest native BF16 SDPA backend (`SDPBackend.CUDNN_ATTENTION`, `enable_gqa=True`, selecting eager and CUDA-Graph winners independently). **All 4 codecs (`BM`, `BP`, `VQ`, `VQ_2B`) strictly beat BF16 cuDNN SDPA on all 21 shapes in pure GPU (CGraph) execution and at `L >= 32K` / batched in WDDM eager mode:**
 
 | Model Shape | Batch & Length | BF16 cuDNN (Eager / CG) | GeoKV-BM (CG / Speedup) | GeoKV-BP (CG / Speedup) | GeoKV-VQ (CG / Speedup) | GeoKV-VQ2B (CG / Speedup) | True Bits/Elem (BM / VQ2B) | Compression (BM / VQ2B) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Qwen2.5-7B (`G=7`) | `B=1, L=8K` | `83.8 / 64.6 us` | `37.1 us` (**1.74×**) | `45.1 us` (**1.43×**) | `49.0 us` (**1.32×**) | `42.9 us` (**1.50×**) | `2.719 / 2.222` | `5.88× / 7.20×` |
-| Qwen2.5-7B (`G=7`) | `B=1, L=16K` | `125.7 / 122.3 us` | `60.2 us` (**2.03×**) | `74.6 us` (**1.64×**) | `82.4 us` (**1.48×**) | `76.3 us` (**1.60×**) | `2.672 / 2.174` | `5.99× / 7.36×` |
-| Qwen2.5-7B (`G=7`) | `B=1, L=32K` | `250.9 / 241.8 us` | `98.2 us` (**2.46×**) | `119.7 us` (**2.02×**) | `142.9 us` (**1.69×**) | `129.3 us` (**1.87×**) | `2.650 / 2.151` | `6.04× / 7.44×` |
-| Qwen2.5-7B (`G=7`) | `B=1, L=64K` | `477.6 / 475.2 us` | `172.7 us` (**2.75×**) | `215.4 us` (**2.21×**) | `259.4 us` (**1.83×**) | `237.1 us` (**2.00×**) | `2.638 / 2.138` | `6.07× / 7.48×` |
-| Qwen2.5-7B (`G=7`) | `B=1, L=128K` | `990.3 / 948.7 us` | `333.3 us` (**2.85×**) | `446.5 us` (**2.12×**) | `490.6 us` (**1.93×**) | `464.8 us` (**2.04×**) | `2.631 / 2.131` | `6.08× / 7.51×` |
-| Qwen2.5-7B (`G=7`) | `B=4, L=32K` | `849.0 / 804.2 us` | `311.5 us` (**2.58×**) | `422.8 us` (**1.90×**) | `468.1 us` (**1.72×**) | `439.2 us` (**1.83×**) | `2.647 / 2.148` | `6.04× / 7.45×` |
-| Qwen2.5-7B (`G=7`) | `B=8, L=32K` | `1930.9 / 1868.7 us` | `590.1 us` (**3.17×**) | `776.8 us` (**2.41×**) | `918.7 us` (**2.03×**) | `818.4 us` (**2.28×**) | `2.647 / 2.148` | `6.04× / 7.45×` |
-| Qwen2.5-7B (`G=7`) | `B=16, L=32K` | `3446.0 / 3346.9 us` | `1233.2 us` (**2.71×**) | `1547.8 us` (**2.16×**) | `1895.1 us` (**1.77×**) | `1667.0 us` (**2.01×**) | `2.647 / 2.148` | `6.04× / 7.45×` |
-| Llama-3.1-8B (`G=4`) | `B=1, L=32K` | `500.4 / 491.6 us` | `176.2 us` (**2.79×**) | `207.3 us` (**2.37×**) | `252.1 us` (**1.95×**) | `227.2 us` (**2.16×**) | `2.647 / 2.148` | `6.04× / 7.45×` |
-| Llama-3.1-8B (`G=4`) | `B=1, L=64K` | `973.8 / 950.3 us` | `315.8 us` (**3.01×**) | `397.0 us` (**2.39×**) | `495.5 us` (**1.92×**) | `469.9 us` (**2.02×**) | `2.636 / 2.137` | `6.07× / 7.49×` |
-| Llama-3.1-8B (`G=4`) | `B=1, L=128K` | `1926.1 / 1819.3 us` | `608.3 us` (**2.99×**) | `774.3 us` (**2.35×**) | `928.9 us` (**1.96×**) | `885.2 us` (**2.06×**) | `2.631 / 2.131` | `6.08× / 7.51×` |
-| Llama-3.1-8B (`G=4`) | `B=4, L=32K` | `1837.0 / 1961.5 us` | `582.7 us` (**3.37×**) | `732.1 us` (**2.68×**) | `959.9 us` (**2.04×**) | `852.9 us` (**2.30×**) | `2.647 / 2.148` | `6.04× / 7.45×` |
-| Llama-3.1-8B (`G=4`) | `B=16, L=32K` | `6807.6 / 6635.3 us` | `2564.5 us` (**2.59×**) | `3033.3 us` (**2.19×**) | `3552.3 us` (**1.87×**) | `3516.6 us` (**1.89×**) | `2.647 / 2.147` | `6.04× / 7.45×` |
-| Llama-3.1-70B (`G=8`) | `B=1, L=64K` | `960.3 / 984.5 us` | `318.3 us` (**3.09×**) | `396.5 us` (**2.48×**) | `475.0 us` (**2.07×**) | `467.1 us` (**2.11×**) | `2.636 / 2.136` | `6.07× / 7.49×` |
-| Llama-3.1-70B (`G=8`) | `B=1, L=128K` | `1926.2 / 1948.4 us` | `610.8 us` (**3.19×**) | `769.8 us` (**2.53×**) | `961.0 us` (**2.03×**) | `852.0 us` (**2.29×**) | `2.631 / 2.131` | `6.08× / 7.51×` |
+| Qwen2.5-7B (`G=7`) | `B=1, L=8K` | `67.7 / 64.6 us` | `39.0 us` (**1.66×**) | `51.1 us` (**1.26×**) | `49.8 us` (**1.30×**) | `47.7 us` (**1.35×**) | `2.719 / 2.222` | `5.88× / 7.20×` |
+| Qwen2.5-7B (`G=7`) | `B=1, L=16K` | `193.9 / 122.8 us` | `63.5 us` (**1.93×**) | `74.4 us` (**1.65×**) | `81.7 us` (**1.50×**) | `78.4 us` (**1.57×**) | `2.672 / 2.174` | `5.99× / 7.36×` |
+| Qwen2.5-7B (`G=7`) | `B=1, L=32K` | `270.2 / 236.2 us` | `96.5 us` (**2.45×**) | `117.9 us` (**2.00×**) | `124.6 us` (**1.90×**) | `128.8 us` (**1.83×**) | `2.650 / 2.151` | `6.04× / 7.44×` |
+| Qwen2.5-7B (`G=7`) | `B=1, L=64K` | `525.1 / 517.8 us` | `170.6 us` (**3.04×**) | `212.3 us` (**2.44×**) | `230.1 us` (**2.25×**) | `232.9 us` (**2.22×**) | `2.638 / 2.138` | `6.07× / 7.48×` |
+| Qwen2.5-7B (`G=7`) | `B=1, L=128K` | `935.8 / 961.9 us` | `320.6 us` (**3.00×**) | `460.9 us` (**2.09×**) | `438.6 us` (**2.19×**) | `465.4 us` (**2.07×**) | `2.631 / 2.131` | `6.08× / 7.51×` |
+| Qwen2.5-7B (`G=7`) | `B=4, L=32K` | `848.6 / 804.4 us` | `310.9 us` (**2.59×**) | `436.0 us` (**1.84×**) | `462.0 us` (**1.74×**) | `498.0 us` (**1.61×**) | `2.647 / 2.148` | `6.04× / 7.45×` |
+| Qwen2.5-7B (`G=7`) | `B=8, L=32K` | `2029.7 / 2048.2 us` | `633.6 us` (**3.23×**) | `768.1 us` (**2.67×**) | `1114.1 us` (**1.84×**) | `1099.5 us` (**1.86×**) | `2.647 / 2.148` | `6.04× / 7.45×` |
+| Qwen2.5-7B (`G=7`) | `B=16, L=32K` | `3858.9 / 3802.9 us` | `1290.4 us` (**2.95×**) | `1477.0 us` (**2.58×**) | `1864.6 us` (**2.04×**) | `1764.1 us` (**2.16×**) | `2.647 / 2.148` | `6.04× / 7.45×` |
+| Llama-3.1-8B (`G=4`) | `B=1, L=32K` | `502.4 / 461.2 us` | `167.7 us` (**2.75×**) | `207.4 us` (**2.22×**) | `236.5 us` (**1.95×**) | `229.1 us` (**2.01×**) | `2.647 / 2.148` | `6.04× / 7.45×` |
+| Llama-3.1-8B (`G=4`) | `B=1, L=64K` | `1040.7 / 955.9 us` | `314.0 us` (**3.04×**) | `397.7 us` (**2.40×**) | `460.0 us` (**2.08×**) | `462.7 us` (**2.07×**) | `2.636 / 2.137` | `6.07× / 7.49×` |
+| Llama-3.1-8B (`G=4`) | `B=1, L=128K` | `1932.3 / 1859.1 us` | `611.2 us` (**3.04×**) | `772.6 us` (**2.41×**) | `854.0 us` (**2.18×**) | `860.6 us` (**2.16×**) | `2.631 / 2.131` | `6.08× / 7.51×` |
+| Llama-3.1-8B (`G=4`) | `B=4, L=32K` | `1930.4 / 1953.8 us` | `587.5 us` (**3.33×**) | `734.8 us` (**2.66×**) | `833.5 us` (**2.34×**) | `933.4 us` (**2.09×**) | `2.647 / 2.148` | `6.04× / 7.45×` |
+| Llama-3.1-8B (`G=4`) | `B=16, L=32K` | `6593.8 / 6325.2 us` | `2373.6 us` (**2.67×**) | `2945.8 us` (**2.15×**) | `3425.3 us` (**1.85×**) | `3347.9 us` (**1.89×**) | `2.647 / 2.147` | `6.04× / 7.45×` |
+| Llama-3.1-70B (`G=8`) | `B=1, L=64K` | `1045.6 / 1031.3 us` | `349.8 us` (**2.95×**) | `430.7 us` (**2.40×**) | `440.7 us` (**2.34×**) | `467.1 us` (**2.21×**) | `2.636 / 2.136` | `6.07× / 7.49×` |
+| Llama-3.1-70B (`G=8`) | `B=1, L=128K` | `2023.7 / 1986.8 us` | `640.9 us` (**3.10×**) | `835.2 us` (**2.38×**) | `1120.4 us` (**1.77×**) | `1130.9 us` (**1.76×**) | `2.631 / 2.131` | `6.08× / 7.51×` |
 
-*(Eager Windows WDDM `GeoKV-BM` speedups closely match CGraph: **2.64×–3.21×** across `64K–128K` and `B=4..16, L=32K`; full 21-row breakdown in `benchmarks/results/kernel_bench_rtx3060.json`.)*
+*(Eager Windows WDDM `GeoKV-BM` speedups closely track CGraph: **2.30×–3.29×** across `64K–128K` and `B=4..16, L=32K`; full 21-row breakdown with all candidate timings, skipped candidates, and run metadata in `benchmarks/results/kernel_bench_rtx3060.json`.)*
 
 ---
 
@@ -221,7 +221,7 @@ Measured across all 21 shapes (`L = 8K–128K`, `B = 1–16`) against PyTorch's 
 
 #### `Qwen2.5-1.5B / 3B` Real `model.generate()` E2E on RTX 3060 (Windows WDDM)
 
-| Model & Shape | `BF16-Exact` (tok/s / Peak / KV) | **`GeoKV-BM`** (tok/s / Speedup / Peak / KV) | **`GeoKV-BP`** (tok/s) | **`GeoKV-VQ_2B`** (tok/s / KV) | Packed-GPU Baselines (tok/s) |
+| Model & Shape | `BF16-Exact` (tok/s / Peak / KV) | **`GeoKV-BM`** (tok/s / Speedup / Peak / KV) | **`GeoKV-BP`** (tok/s) | **`GeoKV-VQ_2B`** (tok/s / KV) | Local PyTorch Dequant+SDPA Baselines† (tok/s) |
 |---|---:|---:|---:|---:|---:|
 | `1.5B` `B=1, L=4K` | `26.2` / `5.01 GB` / `113 MB` | **`30.7`** (`1.18×`) / `3.23 GB` / `20 MB` | `29.7` (`1.14×`) | `25.5` (`17 MB`) | `KIVI-4b 20.5`, `QJL 14.3`, `Polar 7.8` |
 | `1.5B` `B=1, L=16K` | `10.2` / `5.01 GB` / `449 MB` | **`31.3`** (**3.08×**) / `3.54 GB` / `76 MB` | `29.2` (`2.87×`) | `28.4` (`62 MB`) | `KIVI-4b 10.6`, `QJL 7.4`, `Polar 3.1` |
@@ -236,7 +236,7 @@ Measured across all 21 shapes (`L = 8K–128K`, `B = 1–16`) against PyTorch's 
 | `3B` `B=4, L=16K` | `0.4`* / `9.88 GB` / `2308 MB` | **`101.3`** (**257×***) / `6.82 GB` / `388 MB` | `92.6` (`235×*`) | `89.0` (`315 MB`) | `—` |
 | **`3B` `B=8, L=16K`** | **VRAM guard skip** (`est KV 4.62 GB`) | **`177.2`** / **`7.26 GB`** / `775 MB` (`2.69 b/e`) | **`184.2`** | **`178.5`** (`630 MB`) | `—` |
 
-*\*Note: On Windows WDDM PyTorch 2.11, stock HuggingFace `model.generate()` BF16 SDPA falls back to PyTorch's MATH path on GQA and hits shared-VRAM paging near ~9–10 GB; the NVIDIA L4 Linux results above compare end-to-end `model.generate()` directly against native Flash/cuDNN GQA (`1.21×–1.60×` full-model speedup), and both standalone kernel sections isolate explicitly forced native Flash/cuDNN GQA (`2.46×–5.65×`).*
+*\*Note: On Windows WDDM PyTorch 2.11, stock HuggingFace `model.generate()` BF16 SDPA falls back to PyTorch's MATH path on GQA and hits shared-VRAM paging near ~9–10 GB; the NVIDIA L4 Linux results above compare end-to-end `model.generate()` directly against native Flash/cuDNN GQA (`1.21×–1.60×` full-model speedup), and both standalone kernel sections isolate explicitly forced native Flash/cuDNN GQA (`1.66×–5.65×`). †`KIVI-4b`, `QJL`, and `Polar` speeds reflect this repository's local PyTorch dequantize-then-SDPA baseline implementation (`geokv/hf_baselines.py`), not external custom CUDA/Triton kernels.*
 
 ---
 
@@ -261,9 +261,9 @@ Evaluated across **`20,367,360` real `(query, block)` pairs** extracted from `Qw
 ### 2. Verified `GeoKV-L4` Kernel, Direct-I/O & Real-LLM E2E Receipts (RTX 3060 12 GB + Samsung 970 EVO Plus NVMe)
 
 - **Fused Triton `CR-Box` Scan, Paged Stage-1 & Direct-I/O ([benchmarks/results/l4_kernel_bench_rtx3060.json](benchmarks/results/l4_kernel_bench_rtx3060.json)):**
-  - TensorCore Triton `crbox_i8_u4` GPU scan (`0` UB violations, starvation-free Per-Head Rank-Interleaved Round-Robin GQA merge + multi-query specificity + Exact Attention-Guided Cross-Layer Block Propagation `EAGP` + symmetric `±2` boundary expansion): **`39.1 us/layer`** (`1.10 ms` / 28L) at `64K`, **`134.5 us/layer`** (`3.77 ms` / 28L) at `128K`, **`146.7 us/layer`** (`4.11 ms` / 28L) at `256K`.
-  - Paged GeoKV Stage-1 (`geokv/l4/paged_stage1.py`, all 5 codecs, `D=64..256`, `HAS_MASK` disjointness): **`4.82×–7.27×`** faster than BF16 SDPA at `4K` active tokens (`bm` `5.30×`, `bp` `5.53×`, `vq` `5.08×`, `vq8` `7.27×`, `vq_2b` `4.82×`).
-  - Single-FD Cross-Platform Direct-I/O (`geokv/l4/nvme_io.py`): Win32 `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` with IOCP (`GetQueuedCompletionStatusEx`, QD=64) and contiguous per-head extent writes verified active (`1.000×` streaming spill disk ratio; Linux `O_DIRECT`/`posix_fadvise`, macOS `F_NOCACHE`, Copy-on-Write immutable cold sessions).
+  - TensorCore Triton `crbox_i8_u4` GPU scan (`ub_checked=True` with `0` UB violations at `16K`; `ub_violations_checked=null` on unchecked throughput-only `64K–256K` sweeps; starvation-free Per-Head Rank-Interleaved Round-Robin GQA merge + multi-query specificity + Exact Attention-Guided Cross-Layer Block Propagation `EAGP` + symmetric `±2` boundary expansion): **`144.0 us/layer`** (`4.03 ms` / 28L) at `16K`, **`106.2 us/layer`** (`2.98 ms` / 28L) at `64K`, **`120.9 us/layer`** (`3.38 ms` / 28L) at `128K`, **`136.2 us/layer`** (`3.81 ms` / 28L) at `256K`.
+  - Paged GeoKV Stage-1 (`geokv/l4/paged_stage1.py`, all 5 codecs, `D=64..256`, `HAS_MASK` disjointness) vs numerically verified **native BF16 GQA (`SDPBackend.CUDNN_ATTENTION`, `enable_gqa=True`, `65.6 us` CGraph / `130.2 us` eager at `4K` active tokens, `B=1, H_kv=8, G=4, D=128`)**: **`1.35×–1.51×` faster under CUDA Graphs** across `bm`, `bp`, `vq`, and `vq_2b` (`vq_2b` `43.5 us` / `1.51×`, `bm` `44.9 us` / `1.46×`, `bp` `47.1 us` / `1.39×`, `vq` `48.5 us` / `1.35×`; `vq8` `99.1 us` / `0.66×`, and `0.63×–0.90×` in eager Windows WDDM at 4K where host launch overhead dominates two short kernels). Expanded-head BF16 (`repeat_interleave`, `515.2 us` CGraph / `523.4 us` eager) is logged strictly as a diagnostic.
+  - Single-FD Cross-Platform Direct-I/O (`geokv/l4/nvme_io.py`): Win32 `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` with IOCP (`GetQueuedCompletionStatusEx`, QD=64) and contiguous per-head extent writes verified active (`520.3 ms` 28L stream scan, `556.3 ms` 28L GPU box preload, `458.2 ms` 28L random 64-blk fetch, `1.000×` streaming spill disk ratio; Linux `O_DIRECT`/`posix_fadvise`, macOS `F_NOCACHE`, Copy-on-Write immutable cold sessions).
 
 - **Real-LLM E2E Verification (`2048` hot + `1536` cold pool, [geokv_l4_llama32_3b_rtx3060.json](benchmarks/results/geokv_l4_llama32_3b_rtx3060.json), [geokv_l4_qwen25_3b_rtx3060.json](benchmarks/results/geokv_l4_qwen25_3b_rtx3060.json), [geokv_l4_qwen25_15b_rtx3060.json](benchmarks/results/geokv_l4_qwen25_15b_rtx3060.json)):**
   - **Tier-1 Zero Regression (4K WikiText-2):** `max_logit_diff = 0.0`, identical PPL (`21.97318` on `Llama-3.2-3B`, `15.05965` on `Qwen2.5-3B`, `17.37261` on `Qwen2.5-1.5B`), and `0 B` NVMe I/O across all three models.
@@ -279,14 +279,16 @@ Evaluated across **`20,367,360` real `(query, block)` pairs** extracted from `Qw
   - **65,536-Token 30-Fact Cold Resume (`5%–90%` depths, zero re-prefill, `read_only=True` CoW) on RTX 3060 12 GB:**
     On `Llama-3.2-3B`, BF16 KV alone requires `7.00 GiB` + `5.98 GiB` weights = `12.98 GiB` (exceeding 12 GB VRAM); `GeoKV-L4` prefills 64K in `123.6s` (`530.4 tok/s`, `7.16 GiB` peak VRAM), saves in `198.7 ms` (`1.38 GiB` on disk, `5.39×` vs BF16), and retrieves **`9/10` (`90.0%`)** in `gpu` mode and **`5/6` (`83.3%`)** in `nvme_stream` mode at `1.22–1.32s` TTFT, `8.8–9.9 tok/s`, and `0.0–6.2 MiB` cold-load Host RSS delta:
 
-| Model (`64K`, 30 Facts) | Index Residency | Multi-Depth Recall | `HF generate()` (`ALPHA-10`) | Cold Open (`load`) | Median TTFT | Decode (`tok/s`) | Refreshes / Phys NVMe Read | GPU KV (`×` BF16) | Host Pinned / Cold-Load RSS $\Delta$ |
+| Model (`64K`, 30 Facts) | Index Residency | Multi-Depth Recall | `HF generate()` (`ALPHA-10`) | Cold Open (`load`) | Median TTFT | Decode (`tok/s`) | Refreshes / Total Phys NVMe Read (`gblk + box`)† | GPU KV (`×` BF16) | Host Pinned / Cold-Load RSS $\Delta$ |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`Llama-3.2-3B`** *(BF16 >12 GB)* | `gpu` | **`9/10` (`90.0%`)** | **`True`** (`1,485 ms`) | `220.5 ms` | **`1,316.6 ms`** | **`8.80`** | `38` (`1.36`/L) / `67.3 MiB` | `246.5 MiB` (**`29.1×`**) | `1.44 MiB` / **`+6.23 MiB`** (`-13.7` post-Q) |
-| **`Llama-3.2-3B`** *(BF16 >12 GB)* | `nvme_stream` | **`5/6` (`83.3%`)** | **`True`** (`1,529 ms`) | **`106.8 ms`** | **`1,218.3 ms`** | **`9.86`** | **`28` (`1.00`/L)** / `64.0 MiB` | **`83.7 MiB` (`85.7×`)** | `13.31 MiB` / **`+0.00 MiB`** (`+32.2` post-Q) |
-| `Qwen2.5-3B` *(YaRN 2.0)*\* | `gpu` | `3/10` (`30.0%`) | `True` (`2,693 ms`) | `141.7 ms` | **`914.6 ms`** | `8.06` | `43` (`1.19`/L) / `20.7 MiB` | `80.2 MiB` (`28.7×`) | `0.39 MiB` / `+6.23 MiB` (`-16.3` post-Q) |
-| `Qwen2.5-3B` *(YaRN 2.0)*\* | `nvme_stream` | `2/6` (`33.3%`) | `True` (`3,712 ms`) | `98.7 ms` | `1,025.0 ms` | `8.81` | `36` (`1.00`/L) / `19.3 MiB` | `27.5 MiB` (`83.9×`) | `3.36 MiB` / `+0.00 MiB` (`+8.2` post-Q) |
-| `Qwen2.5-1.5B` *(YaRN 2.0)*\* | `gpu` | `0/10` (`0.0%`) | `False` (`2,978 ms`) | `117.7 ms` | **`772.5 ms`** | `10.57` | `36` (`1.29`/L) / `16.6 MiB` | `62.5 MiB` (`28.7×`) | `0.36 MiB` / `+6.23 MiB` (`-11.1` post-Q) |
-| `Qwen2.5-1.5B` *(YaRN 2.0)*\* | `nvme_stream` | `0/6` (`0.0%`) | `False` (`3,014 ms`) | `70.3 ms` | **`815.3 ms`** | `10.52` | `28` (`1.00`/L) / `14.9 MiB` | `21.8 MiB` (`82.4×`) | `3.33 MiB` / `+0.00 MiB` (`+7.8` post-Q) |
+| **`Llama-3.2-3B`** *(BF16 >12 GB)* | `gpu` | **`9/10` (`90.0%`)** | **`True`** (`1,485 ms`) | `220.5 ms` | **`1,316.6 ms`** | **`8.80`** | `38` (`1.36`/L) / `67.3 MiB` (`67.3 + 0.0`) | `246.5 MiB` (**`29.1×`**) | `1.44 MiB` / **`+6.23 MiB`** (`-13.7` post-Q) |
+| **`Llama-3.2-3B`** *(BF16 >12 GB)* | `nvme_stream` | **`5/6` (`83.3%`)** | **`True`** (`1,529 ms`) | **`106.8 ms`** | **`1,218.3 ms`** | **`9.86`** | **`28` (`1.00`/L)** / `238.1 MiB` (`64.0 + 174.1`) | **`83.7 MiB` (`85.7×`)** | `13.31 MiB` / **`+0.00 MiB`** (`+32.2` post-Q) |
+| `Qwen2.5-3B` *(YaRN 2.0)*\* | `gpu` | `3/10` (`30.0%`) | `True` (`2,693 ms`) | `141.7 ms` | **`914.6 ms`** | `8.06` | `43` (`1.19`/L) / `20.7 MiB` (`20.7 + 0.0`) | `80.2 MiB` (`28.7×`) | `0.39 MiB` / `+6.23 MiB` (`-16.3` post-Q) |
+| `Qwen2.5-3B` *(YaRN 2.0)*\* | `nvme_stream` | `2/6` (`33.3%`) | `True` (`3,712 ms`) | `98.7 ms` | `1,025.0 ms` | `8.81` | `36` (`1.00`/L) / `75.3 MiB` (`19.3 + 56.0`) | `27.5 MiB` (`83.9×`) | `3.36 MiB` / `+0.00 MiB` (`+8.2` post-Q) |
+| `Qwen2.5-1.5B` *(YaRN 2.0)*\* | `gpu` | `0/10` (`0.0%`) | `False` (`2,978 ms`) | `117.7 ms` | **`772.5 ms`** | `10.57` | `36` (`1.29`/L) / `16.6 MiB` (`16.6 + 0.0`) | `62.5 MiB` (`28.7×`) | `0.36 MiB` / `+6.23 MiB` (`-11.1` post-Q) |
+| `Qwen2.5-1.5B` *(YaRN 2.0)*\* | `nvme_stream` | `0/6` (`0.0%`) | `False` (`3,014 ms`) | `70.3 ms` | **`815.3 ms`** | `10.52` | `28` (`1.00`/L) / `58.4 MiB` (`14.9 + 43.5`) | `21.8 MiB` (`82.4×`) | `3.33 MiB` / `+0.00 MiB` (`+7.8` post-Q) |
+
+*†Total per-query physical NVMe reads sum BOTH `blocks.gblk` payload reads AND `index.box` streaming scan reads from the saved archive counters (`gblk_archive_io + box_archive_io`). In `gpu` mode, the `.box` index is preloaded once during `load_session()` (reported separately in `session_open_io`), leaving `0.0 MiB` query-time `.box` reads.*
 
 *\*Honest limitation note on `Qwen2.5-1.5B / 3B` at 64K (`YaRN 2.0`): Unlike native-128K `Llama-3.2-3B` (`H_kv=8, G=3`), `Qwen2.5-1.5B` already degrades to `6/10 (60.0%)` in lossless `BF16-Exact` with YaRN 2.0 (matched `6/10` by dense `GeoKV-BM`, while `Qwen2.5-3B` dense `GeoKV-BM` hits `8/10`). Under `2.3%` sparse Tier-2 retrieval, Qwen2.5 combines high GQA sharing (`H_kv=2, G=6..8` sharing one cold pool), single-digit 6-token numeric codes, and post-RoPE rotation of its giant QKV bias (`||b_K|| ≈ 878`, causing `7.1×` Layer-0 `s_c` drift from `0K` to `62K` under prefix-frozen `mu_K`). Isolated fresh-process `load_session()` RSS includes `~146 MiB` one-time CUDA context/DLL initialization that stays constant across `close()` (`153.5 -> 147.3 MiB` in `gpu`, `146.4 -> 146.4 MiB` in `nvme_stream`, i.e., `0–6 MiB` retained cache RAM).*
 
@@ -295,7 +297,7 @@ Evaluated across **`20,367,360` real `(query, block)` pairs** extracted from `Qw
 ## Reproducibility & Benchmark Commands
 
 ```bash
-# 1. Full local CPU + GPU + SOTA baseline + GeoKV-L4 + HuggingFace test suite (1,287 tests)
+# 1. Full local CPU + GPU + SOTA baseline + GeoKV-L4 + HuggingFace test suite (1,305 tests)
 pytest -q
 
 # 2. Standalone fused Triton decode vs fastest PyTorch BF16 SDPA benchmark (all 4 codecs, 21 shapes)

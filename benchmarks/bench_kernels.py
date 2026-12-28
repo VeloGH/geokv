@@ -24,16 +24,61 @@ from __future__ import annotations
 import argparse
 import json
 import pathlib
+import platform
+import subprocess
+import sys
+import time
 import warnings
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
+import triton
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from geokv.cache import GeoKVLayerCache
 from geokv.config import GeoKVConfig
 from geokv.kernels.decode_fused import DeviceScratchPool
+
+
+def _git_sha() -> str:
+    try:
+        return (
+            subprocess.check_output(
+                ["git", "rev-parse", "--short", "HEAD"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=5,
+            ).strip()
+            or "unknown"
+        )
+    except Exception:
+        return "unknown"
+
+
+def validate_resume_compatibility(existing: Dict[str, Any], current_meta: Dict[str, Any]) -> None:
+    """Refuse to merge `--resume` benchmark results produced on incompatible hardware,
+    library versions, git commits, or run modes."""
+    existing_gpu = existing.get("gpu", {})
+    existing_meta = existing.get("meta", {})
+    checks = [
+        ("gpu.name", existing_gpu.get("name"), current_meta.get("gpu_name")),
+        ("torch_version", existing_gpu.get("torch_version") or existing_meta.get("torch_version"), current_meta.get("torch_version")),
+        ("triton_version", existing_meta.get("triton_version"), current_meta.get("triton_version")),
+        ("git_sha", existing_meta.get("git_sha"), current_meta.get("git_sha")),
+        ("quick", existing_meta.get("quick"), current_meta.get("quick")),
+    ]
+    mismatches = [
+        f"{field}: existing={old!r} != current={new!r}"
+        for field, old, new in checks
+        if old != new
+    ]
+    if mismatches:
+        raise RuntimeError(
+            "Refusing to merge incompatible benchmark run on --resume ("
+            + "; ".join(mismatches)
+            + ")."
+        )
 
 
 def _lock_gpu_p0_clock(device: torch.device) -> None:
@@ -103,13 +148,15 @@ def bench_bf16_sdpa_best(
     k: torch.Tensor,  # [B, H_kv, L, D] bf16
     v: torch.Tensor,  # [B, H_kv, L, D] bf16
 ) -> Dict[str, Any]:
-    """Probe ALL PyTorch BF16 SDPA backends and return the strictly fastest baseline."""
+    """Probe ALL PyTorch BF16 SDPA backends, record all timings and skipped candidates,
+    and select eager and CUDA-Graph winners independently."""
     results: Dict[str, Any] = {}
+    skipped: Dict[str, str] = {}
     h_q = q.shape[1]
     h_kv = k.shape[1]
     g = h_q // h_kv
 
-    def _try_bench_cgraph(fn_call) -> float | None:
+    def _try_bench_cgraph(fn_call) -> Tuple[Optional[float], Optional[str]]:
         try:
             fn_call()
             torch.cuda.synchronize()
@@ -118,9 +165,9 @@ def bench_bf16_sdpa_best(
                 _ = fn_call()
             t_cg, _ = bench_cuda_us(lambda: cg_b.replay(), warmup=12, iters=60)
             del cg_b
-            return round(t_cg, 2)
-        except Exception:
-            return None
+            return round(t_cg, 2), None
+        except Exception as exc:
+            return None, str(exc)[:140]
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
@@ -136,31 +183,46 @@ def bench_bf16_sdpa_best(
                     with sdpa_kernel(backend):
                         return F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
 
+                out_chk = _run_bk()
+                if not torch.isfinite(out_chk).all():
+                    skipped[bname] = "non-finite output"
+                    continue
                 t_us, _ = bench_cuda_us(_run_bk, warmup=12, iters=60)
                 results[f"{bname}_us"] = round(t_us, 2)
-                t_cg = _try_bench_cgraph(_run_bk)
+                t_cg, cg_err = _try_bench_cgraph(_run_bk)
                 if t_cg is not None:
                     results[f"{bname}_cgraph_us"] = t_cg
+                elif cg_err is not None:
+                    skipped[f"{bname}_cgraph"] = cg_err
             except Exception as exc:
                 results[f"{bname}_err"] = str(exc)[:120]
+                skipped[bname] = str(exc)[:140]
 
         # 2. Default auto-dispatch with enable_gqa=True
         try:
             def _run_auto():
                 return F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
 
-            t_auto, _ = bench_cuda_us(_run_auto, warmup=10, iters=40)
-            results["auto_gqa_us"] = round(t_auto, 2)
-            t_auto_cg = _try_bench_cgraph(_run_auto)
-            if t_auto_cg is not None:
-                results["auto_gqa_cgraph_us"] = t_auto_cg
+            out_auto = _run_auto()
+            if not torch.isfinite(out_auto).all():
+                skipped["auto_gqa"] = "non-finite output"
+            else:
+                t_auto, _ = bench_cuda_us(_run_auto, warmup=10, iters=40)
+                results["auto_gqa_us"] = round(t_auto, 2)
+                t_auto_cg, cg_err = _try_bench_cgraph(_run_auto)
+                if t_auto_cg is not None:
+                    results["auto_gqa_cgraph_us"] = t_auto_cg
+                elif cg_err is not None:
+                    skipped["auto_gqa_cgraph"] = cg_err
         except Exception as exc:
             results["auto_gqa_err"] = str(exc)[:120]
+            skipped["auto_gqa"] = str(exc)[:140]
 
         # 3. Expanded repeat_interleave probe if plenty of free VRAM (avoids WDDM spill on Windows)
         free_b, _ = torch.cuda.mem_get_info()
         exp_bytes = int(k.numel() * g * 2 * 2)
-        if exp_bytes < min(1_500_000_000, int(free_b * 0.35)):
+        exp_limit = min(1_500_000_000, int(free_b * 0.35))
+        if exp_bytes < exp_limit:
             try:
                 k_exp = k.repeat_interleave(g, dim=1)
                 v_exp = v.repeat_interleave(g, dim=1)
@@ -174,16 +236,25 @@ def bench_bf16_sdpa_best(
                             with sdpa_kernel(backend):
                                 return F.scaled_dot_product_attention(q, k_exp, v_exp)
 
+                        out_exp = _run_exp()
+                        if not torch.isfinite(out_exp).all():
+                            skipped[bname] = "non-finite output"
+                            continue
                         t_exp, _ = bench_cuda_us(_run_exp, warmup=8, iters=40)
                         results[f"{bname}_us"] = round(t_exp, 2)
-                        t_exp_cg = _try_bench_cgraph(_run_exp)
+                        t_exp_cg, cg_err = _try_bench_cgraph(_run_exp)
                         if t_exp_cg is not None:
                             results[f"{bname}_cgraph_us"] = t_exp_cg
-                    except Exception:
-                        pass
+                        elif cg_err is not None:
+                            skipped[f"{bname}_cgraph"] = cg_err
+                    except Exception as exc:
+                        skipped[bname] = str(exc)[:140]
                 del k_exp, v_exp
             except Exception as exc:
                 results["expanded_err"] = str(exc)[:120]
+                skipped["expanded"] = str(exc)[:140]
+        else:
+            skipped["expanded"] = f"skipped by VRAM guard (expanded_kv={exp_bytes}B >= limit={exp_limit}B)"
 
     valid = {
         k_n: v_n
@@ -220,10 +291,15 @@ def bench_bf16_sdpa_best(
         "bf16_kv_bytes": bf16_bytes,
         "bf16_effective_bw_gbs": bf16_bw,
         "details": results,
+        "skipped_candidates": skipped,
     }
 
 
-def run_benchmark_suite(quick: bool = False) -> Dict[str, Any]:
+def run_benchmark_suite(
+    quick: bool = False,
+    out_path: Optional[pathlib.Path] = None,
+    resume: bool = False,
+) -> Dict[str, Any]:
     device = torch.device("cuda:0")
     props = torch.cuda.get_device_properties(device)
     gpu_info = {
@@ -233,7 +309,26 @@ def run_benchmark_suite(quick: bool = False) -> Dict[str, Any]:
         "compute_capability": f"{props.major}.{props.minor}",
         "torch_version": torch.__version__,
     }
-    print(f"GPU: {gpu_info}", flush=True)
+    run_meta = {
+        "gpu_name": props.name,
+        "torch_version": torch.__version__,
+        "triton_version": triton.__version__,
+        "python_version": platform.python_version(),
+        "git_sha": _git_sha(),
+        "command": " ".join(["python", "benchmarks/bench_kernels.py", *sys.argv[1:]]),
+        "quick": bool(quick),
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    print(f"GPU: {gpu_info} | meta: {run_meta}", flush=True)
+
+    existing_records: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+    if resume and out_path is not None and out_path.exists():
+        existing = json.loads(out_path.read_text(encoding="utf-8"))
+        validate_resume_compatibility(existing, run_meta)
+        for rec in existing.get("records", []):
+            key = (str(rec["model_shape"]), int(rec["B"]), int(rec["L"]))
+            existing_records[key] = rec
+        print(f"Resuming compatible run with {len(existing_records)} completed records.", flush=True)
 
     # (name, num_layers, H_q, H_kv, D)
     shapes = [
@@ -380,25 +475,36 @@ def run_benchmark_suite(quick: bool = False) -> Dict[str, Any]:
         )
         return rec
 
+    def _run_or_reuse(model_name: str, n_layers: int, h_q: int, h_kv: int, d: int, b: int, l_seq: int) -> None:
+        key = (model_name, b, l_seq)
+        if key in existing_records:
+            records.append(existing_records[key])
+            return
+        records.append(eval_case(model_name, n_layers, h_q, h_kv, d, b, l_seq))
+        if out_path is not None:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps({"meta": run_meta, "gpu": gpu_info, "records": records}, indent=2))
+
     for model_name, n_layers, h_q, h_kv, d in shapes:
         for l_seq in seq_lens:
-            records.append(eval_case(model_name, n_layers, h_q, h_kv, d, 1, l_seq))
+            _run_or_reuse(model_name, n_layers, h_q, h_kv, d, 1, l_seq)
 
     for model_name, n_layers, h_q, h_kv, d in [("Qwen2.5-7B", 28, 28, 4, 128), ("Llama-3.1-8B", 32, 32, 8, 128)]:
         for b, l_seq in batched_configs:
-            records.append(eval_case(model_name, n_layers, h_q, h_kv, d, b, l_seq))
+            _run_or_reuse(model_name, n_layers, h_q, h_kv, d, b, l_seq)
 
-    return {"gpu": gpu_info, "records": records}
+    return {"meta": run_meta, "gpu": gpu_info, "records": records}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=str, default="benchmarks/results/kernel_bench.json")
     parser.add_argument("--quick", action="store_true")
+    parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
 
-    out = run_benchmark_suite(quick=args.quick)
     out_path = pathlib.Path(args.out)
+    out = run_benchmark_suite(quick=args.quick, out_path=out_path, resume=args.resume)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(out, indent=2))
     print(f"Saved results to {out_path}")
