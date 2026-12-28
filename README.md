@@ -322,6 +322,11 @@ COLAB_MODEL=Qwen/Qwen2.5-7B-Instruct python benchmarks/colab_run_gpu_suite.py
 
 *Saved receipt inventory (`benchmarks/results/`): Cloud NVIDIA L4 (`kernel_bench_l4.json`, `llm_eval_qwen25_7b_l4.json`, `llm_eval_llama31_8b_l4.json` collected via `colab-mcp`), local RTX 3060 `GeoKV v1` (`kernel_bench_rtx3060.json`, `llm_eval_qwen25_15b_rtx3060.json`, `llm_eval_qwen25_3b_rtx3060.json`), and local RTX 3060 `GeoKV-L4` (`dcbox_real_llm_proof.json`, `l4_kernel_bench_rtx3060.json`, `geokv_l4_llama32_3b_rtx3060.json`, `geokv_l4_qwen25_3b_rtx3060.json`, `geokv_l4_qwen25_15b_rtx3060.json`).*
 
+## Acknowledgments & References
+
+- **Tier-2 NVMe `L4` & Box-Bound Indexing (`geokv/l4/`):** The `GeoKV-L4` 2-tier NVMe Direct-I/O cold-archive, dual-channel upper-bound + centroid box indexing, layerwise prefill, and persistent cold-session resume architecture is independently implemented for CUDA/Triton and sub-3-bit GeoKV wire formats, directly inspired by [HorizonKV (HKV)](https://github.com/ashhart/HKV) (Ash Hart, MIT License), as well as min-max page-bound retrieval ideas from **Quest** (ICML 2024) and **ArkVale** (NeurIPS 2024).
+- **Geometric Compression & Baselines (`geokv/`):** Builds upon and evaluates against **Mezzadri (2007)** (Haar orthogonal sampling), **StreamingLLM** (attention sinks), **KIVI**, **QJL**, **PolarQuant**, and **TurboQuant**.
+
 ## License
 
 Released under the [MIT License](LICENSE).
