@@ -170,15 +170,14 @@ def _apply_sliding_window_to_mask(
     as_additive: bool = False,
 ) -> Optional[torch.Tensor]:
     """Intersect optional `attention_mask` with causal + `sliding_window` bounds for `[q_start..q_start+q_len)`."""
-    sw_active = sliding_window is not None and sliding_window > 0 and k_len > sliding_window
-    if not sw_active and attention_mask is not None:
+    # k_len is tile-local. Early tiles can fit inside the window but still
+    # need the causal upper bound because both callers pass is_causal=False to SDPA.
+    if sliding_window is None or sliding_window <= 0:
         return attention_mask
-    if not sw_active and attention_mask is None:
-        return None
 
     q_pos = torch.arange(q_start, q_start + q_len, device=device).unsqueeze(1)
     k_pos = torch.arange(0, k_len, device=device).unsqueeze(0)
-    allow = k_pos > (q_pos - int(sliding_window))  # type: ignore[arg-type]
+    allow = k_pos > (q_pos - int(sliding_window))
     if is_causal:
         allow = allow & (k_pos <= q_pos)
     allow_4d = allow.view(1, 1, q_len, k_len)
